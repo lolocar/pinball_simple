@@ -152,8 +152,8 @@ function createFlippers() {
   const rightPivot = { x: 330, y: 650 };
   const restAngleL = 0.4;
   const restAngleR = Math.PI - 0.4;
-  const activeAngleL = -0.25;
-  const activeAngleR = Math.PI + 0.25;
+  const activeAngleL = -0.6;
+  const activeAngleR = Math.PI + 0.6;
   const length = 75;
 
   return [
@@ -1003,7 +1003,7 @@ function drawDecorations() {
 
 // ── Slider Box ─────────────────────────────────────────────────
 function updateSliderBox() {
-  if (!state.sliderBox || state.phase !== 'playing') return;
+  if (!state.sliderBox) return;
   const box = state.sliderBox;
   box.x += box.vx;
   if (box.x <= box.minX || box.x >= box.maxX) {
