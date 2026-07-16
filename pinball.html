@@ -1,0 +1,1129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Pinball</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0a0a1a;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+  overflow: hidden;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+}
+canvas {
+  border-radius: 8px;
+  box-shadow: 0 0 60px rgba(0, 150, 255, 0.3), 0 0 120px rgba(0, 100, 200, 0.15);
+}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+// ── Configuration ──────────────────────────────────────────────
+const W = 480;
+const H = 780;
+const BALL_RADIUS = 10;
+const GRAVITY = 0.25;
+const MAX_BALLS = 3;
+const MAX_FLIPPER_SPAM = 30; // activations before tilt
+const FLIPPER_SPAM_DECAY = 0.5; // per-second decay
+const FLIPPER_FORCE = 0.18;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = W;
+canvas.height = H;
+
+// ── Physics Helpers ────────────────────────────────────────────
+function circleCircleHit(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const dist = Math.sqrt(dx * dx + dy * dy);
+  return dist < a.r + b.r ? { dist, nx: dx / (dist || 1), ny: dy / (dist || 1) } : null;
+}
+
+function circleRectHit(circle, rect) {
+  let closestX = Math.max(rect.x, Math.min(circle.x, rect.x + rect.w));
+  let closestY = Math.max(rect.y, Math.min(circle.y, rect.y + rect.h));
+  const dx = circle.x - closestX, dy = circle.y - closestY;
+  const dist = Math.sqrt(dx * dx + dy * dy);
+  return dist < circle.r ? { dist, nx: dx / (dist || 1), ny: dy / (dist || 1), closestX, closestY } : null;
+}
+
+function circleLineHit(cx, cy, cr, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return null;
+  let t = ((cx - x1) * dx + (cy - y1) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  const closestX = x1 + t * dx, closestY = y1 + t * dy;
+  const distDx = cx - closestX, distDy = cy - closestY;
+  const dist = Math.sqrt(distDx * distDx + distDy * distDy);
+  return dist < cr ? { dist, nx: distDx / (dist || 1), ny: distDy / (dist || 1), t, closestX, closestY } : null;
+}
+
+const TWO_PI = Math.PI * 2;
+function normalizeAngle(angle) {
+  angle %= TWO_PI;
+  return angle < 0 ? angle + TWO_PI : angle;
+}
+
+function angleOnArc(angle, startAngle, endAngle, anticlockwise = false) {
+  angle = normalizeAngle(angle);
+  startAngle = normalizeAngle(startAngle);
+  endAngle = normalizeAngle(endAngle);
+
+  if (anticlockwise) {
+    if (startAngle < endAngle) startAngle += TWO_PI;
+    if (angle < endAngle) angle += TWO_PI;
+    return angle <= startAngle && angle >= endAngle;
+  }
+
+  if (endAngle < startAngle) endAngle += TWO_PI;
+  if (angle < startAngle) angle += TWO_PI;
+  return angle >= startAngle && angle <= endAngle;
+}
+
+function closestArcEndpoint(angle, startAngle, endAngle) {
+  const normalized = normalizeAngle(angle);
+  const start = normalizeAngle(startAngle);
+  const end = normalizeAngle(endAngle);
+  const diff = (a, b) => {
+    const d = Math.abs(a - b) % TWO_PI;
+    return d > Math.PI ? TWO_PI - d : d;
+  };
+  return diff(normalized, start) <= diff(normalized, end) ? startAngle : endAngle;
+}
+
+function circleArcHit(cx, cy, cr, arcCx, arcCy, arcR, startAngle, endAngle, anticlockwise = false) {
+  const dx = cx - arcCx, dy = cy - arcCy;
+  const distFromCenter = Math.sqrt(dx * dx + dy * dy);
+  if (distFromCenter === 0) return null;
+  let angle = Math.atan2(dy, dx);
+
+  let clampedAngle = angle;
+  if (!angleOnArc(angle, startAngle, endAngle, anticlockwise)) {
+    clampedAngle = closestArcEndpoint(angle, startAngle, endAngle);
+  }
+
+  const closestX = arcCx + arcR * Math.cos(clampedAngle);
+  const closestY = arcCy + arcR * Math.sin(clampedAngle);
+  const distDx = cx - closestX, distDy = cy - closestY;
+  const dist = Math.sqrt(distDx * distDx + distDy * distDy);
+  return dist < cr ? { dist, nx: distDx / (dist || 1), ny: distDy / (dist || 1), closestX, closestY } : null;
+}
+
+// ── Game State ─────────────────────────────────────────────────
+let state = {
+  score: 0,
+  balls: MAX_BALLS,
+  phase: 'aiming', // aiming, firing, playing, tilt, gameover
+  ball: null,
+  lastBallAwardScore: 0, // tracks the score threshold last awarded for extra balls
+  flippers: [null, null],
+  bumpers: [],
+  walls: [],
+  drainZones: [],
+  plungerPos: 0,
+  plungerPower: 0,
+  plungerFiring: false,
+  flipperSpam: 0,
+  lastFlipperHitTime: 0,
+  particles: [],
+  trail: [],
+  comboCount: 0,
+  comboTimer: 0,
+  shakeTimer: 0,
+  shakeIntensity: 0,
+  flashText: null,
+  flashTimer: 0,
+  bgMessage: null,
+  bgMessageTimer: 0, // persistent background message (not overwritten by score flashes)
+  sliderBox: null, // moving string box
+};
+
+// ── Initialize Objects ─────────────────────────────────────────
+function createFlippers() {
+  const leftPivot = { x: 138, y: 650 };
+  const rightPivot = { x: 330, y: 650 };
+  const restAngleL = 0.4;
+  const restAngleR = Math.PI - 0.4;
+  const activeAngleL = -0.25;
+  const activeAngleR = Math.PI + 0.25;
+  const length = 75;
+
+  return [
+    { pivot: leftPivot, length, restAngle: restAngleL, activeAngle: activeAngleL, angle: restAngleL, targetAngle: restAngleL, active: false, lastHitTime: 0 },
+    { pivot: rightPivot, length, restAngle: restAngleR, activeAngle: activeAngleR, angle: restAngleR, targetAngle: activeAngleR, active: false, lastHitTime: 0 },
+  ];
+}
+
+function createBumpers() {
+  return [
+    { x: 240, y: 220, r: 28, score: 300, hits: 0, color: '#ff3366', glow: '#ff6699', flash: 0, cooldown: 0 },
+    { x: 155, y: 310, r: 25, score: 250, hits: 0, color: '#33aaff', glow: '#66ccff', flash: 0, cooldown: 0 },
+    { x: 325, y: 310, r: 25, score: 250, hits: 0, color: '#33ff99', glow: '#66ffbb', flash: 0, cooldown: 0 },
+    { x: 240, y: 380, r: 22, score: 200, hits: 0, color: '#ff9933', glow: '#ffbb66', flash: 0, cooldown: 0 },
+    { x: 155, y: 440, r: 20, score: 150, hits: 0, color: '#cc33ff', glow: '#dd66ff', flash: 0, cooldown: 0 },
+    { x: 325, y: 440, r: 20, score: 150, hits: 0, color: '#ffff33', glow: '#ffff88', flash: 0, cooldown: 0 },
+  ];
+}
+
+function createWalls() {
+  return [
+    // Left wall starts below the rounded corner
+    { x1: 40, y1: 220, x2: 40, y2: 720 },
+    // Right wall (below curved top-right corner)
+    { x1: 460, y1: 200, x2: 460, y2: 520 },
+    // Plunger lane left wall (upper section)
+    { x1: 425, y1: 640, x2: 425, y2: 750 },
+    // Plunger lane one-way gate — blocks ball re-entering from playfield
+    { x1: 425, y1: 100, x2: 425, y2: 640, oneWay: true },
+    // Top wall (starts where curved left corner ends)
+    { x1: 160, y1: 100, x2: 360, y2: 100 },
+    // Top-left curved wall — quarter arc from top wall to left wall
+    { isArc: true, cx: 160, cy: 220, r: 120, startAngle: -Math.PI / 2, endAngle: Math.PI, anticlockwise: true },
+    // Top-right curved wall — larger quarter arc from top wall to right wall
+    { isArc: true, cx: 360, cy: 200, r: 100, startAngle: -Math.PI / 2, endAngle: 0 },
+    // Angled guides leading to flipper zone
+    { x1: 41, y1: 600, x2: 130, y2: 645 },
+    { x1: 420, y1: 600, x2: 330, y2: 645 },
+    // Drain wall (bottom between flippers)
+    { x1: 100, y1: 750, x2: 390, y2: 740 },
+  ];
+}
+
+
+function createDrainZones() {
+  return [
+    { x: 40, y: 730, w: 390, h: 50 },
+  ];
+}
+
+// ── Particles ──────────────────────────────────────────────────
+function spawnParticles(x, y, color, count, speed) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const spd = Math.random() * speed + 1;
+    state.particles.push({
+      x, y,
+      vx: Math.cos(angle) * spd,
+      vy: Math.sin(angle) * spd,
+      life: 1,
+      decay: 0.02 + Math.random() * 0.03,
+      size: 2 + Math.random() * 3,
+      color,
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = state.particles.length - 1; i >= 0; i--) {
+    const p = state.particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life -= p.decay;
+    if (p.life <= 0) state.particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  state.particles.forEach(p => {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ── Init Game ──────────────────────────────────────────────────
+function initGame() {
+  state.score = 0;
+  state.balls = MAX_BALLS;
+  state.phase = 'aiming';
+  state.flipperSpam = 0;
+  state.comboCount = 0;
+  state.comboTimer = 0;
+  state.particles = [];
+  state.trail = [];
+  state.flashText = null;
+  state.flashTimer = 0;
+  state.bgMessage = null;
+  state.bgMessageTimer = 0;
+  state.shakeTimer = 0;
+
+  state.flippers = createFlippers();
+  state.bumpers = createBumpers();
+  state.walls = createWalls();
+  state.drainZones = createDrainZones();
+  state.plungerPos = 0;
+  state.plungerPower = 0;
+  state.plungerFiring = false;
+  state.lastBallAwardScore = 0;
+  // Moving string box — slides left-right, ball bounces off its top
+  state.sliderBox = {
+    x: 265,
+    y: 520,
+    w: 90,
+    h: 30, // 3:1 w:h ratio
+    vx: 1.5, // slow left-right movement
+    minX: 180,
+    maxX: 425 - 90, // right edge touches the one-sided wall
+    counter: 5, // starts at 5, resets at 10 → awards 50,000 points
+    cooldown: 0, // prevent rapid re-trigger of top hit
+  };
+  resetBall();
+}
+
+function resetBall() {
+  state.ball = { x: 442, y: 730, vx: 0, vy: 0, r: BALL_RADIUS };
+  state.phase = 'aiming';
+  state.plungerPos = 0;
+  state.plungerPower = 0;
+  state.plungerFiring = false;
+
+  // Reset bumper cooldowns
+  state.bumpers.forEach(bumper => { bumper.cooldown = 0; });
+}
+
+// ── Input ──────────────────────────────────────────────────────
+const keys = {};
+document.addEventListener('keydown', e => {
+  if (['ArrowLeft','ArrowRight','ArrowDown','Space','KeyA','KeyD','KeyR'].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  handleInput(e.code, true);
+});
+document.addEventListener('keyup', e => {
+  keys[e.code] = false;
+  handleInput(e.code, false);
+});
+
+function handleInput(code, pressed) {
+  if (state.phase === 'gameover' && pressed && code === 'KeyR') {
+    initGame();
+    return;
+  }
+  if (state.phase === 'tilt' && pressed && code === 'KeyR') {
+    initGame();
+    return;
+  }
+
+  // Flipper input
+  if (state.phase === 'playing') {
+    if (code === 'ArrowLeft' || code === 'KeyA') {
+      state.flippers[0].active = pressed;
+    }
+    if (code === 'ArrowRight' || code === 'KeyD') {
+      state.flippers[1].active = pressed;
+    }
+  }
+
+  // Plunger
+  if (state.phase === 'aiming') {
+    if ((code === 'Space' || code === 'ArrowRight' || code === 'ArrowDown') && pressed) {
+      state.plungerFiring = true;
+    }
+  }
+  if (state.phase === 'aiming' && !pressed && (code === 'Space' || code === 'ArrowRight' || code === 'ArrowDown')) {
+    fireBall();
+  }
+}
+
+function fireBall() {
+  state.plungerFiring = false;
+  const power = Math.max(state.plungerPower, 8);
+  state.ball.vy = -power;
+  state.ball.vx = -0.5 + Math.random() * 0.3;
+  state.plungerPower = 0;
+  state.phase = 'playing';
+}
+
+// ── Physics Update ─────────────────────────────────────────────
+const PHYSICS_SUBSTEPS = 16;
+
+function updateBall() {
+  if (state.phase !== 'playing') return;
+
+  const ball = state.ball;
+
+  // Apply gravity
+  ball.vy += GRAVITY;
+
+  // Speed limit
+  const maxSpeed = 20;
+  const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+  if (speed > maxSpeed) {
+    ball.vx = (ball.vx / speed) * maxSpeed;
+    ball.vy = (ball.vy / speed) * maxSpeed;
+  }
+
+  // Sub-stepping — prevents tunneling through thin walls at high speed
+  for (let s = 0; s < PHYSICS_SUBSTEPS; s++) {
+    const subVx = ball.vx / PHYSICS_SUBSTEPS;
+    const subVy = ball.vy / PHYSICS_SUBSTEPS;
+
+    // Clamp sub-step distance to ball radius — prevents tunneling through bumpers
+    const subSpeed = Math.sqrt(subVx * subVx + subVy * subVy);
+    const maxStep = ball.r;
+    let mvx = subVx, mvy = subVy;
+    if (subSpeed > maxStep) {
+      const scale = maxStep / subSpeed;
+      mvx *= scale;
+      mvy *= scale;
+    }
+
+    ball.x += mvx;
+    ball.y += mvy;
+
+    // Wall collisions
+    state.walls.forEach(wall => {
+      if (wall.oneWay && ball.vx < 0) return;
+      let hit = null;
+      if (wall.isArc) {
+        hit = circleArcHit(ball.x, ball.y, ball.r, wall.cx, wall.cy, wall.r, wall.startAngle, wall.endAngle, wall.anticlockwise);
+      } else {
+        hit = circleLineHit(ball.x, ball.y, ball.r, wall.x1, wall.y1, wall.x2, wall.y2);
+      }
+      if (hit) {
+        const dot = ball.vx * hit.nx + ball.vy * hit.ny;
+        ball.vx -= 2 * dot * hit.nx * 0.6;
+        ball.vy -= 2 * dot * hit.ny * 0.6;
+        ball.x += hit.nx * (ball.r - hit.dist + 1);
+        ball.y += hit.ny * (ball.r - hit.dist + 1);
+      }
+    });
+
+    // Bumper collisions — static check only
+    // Distance is clamped to ball.r (10px) per substep, and bumper radii are 20+.
+    // The ball can never tunnel through in one substep, so a swept test is unnecessary.
+    state.bumpers.forEach(bumper => {
+      // Cooldown prevents the same bumper from re-triggering multiple times per hit
+      // (ball can still overlap for a few substeps after the bounce velocity applies)
+      if (bumper.cooldown > 0) return;
+
+      const hit = circleCircleHit({ x: ball.x, y: ball.y, r: ball.r }, bumper);
+      if (hit) {
+        bumper.cooldown = 8; // skip next 8 substeps (~0.5 seconds at 60fps)
+        const bounceForce = 8 + Math.random() * 2;
+        // hit.nx/ny points from ball to bumper, so negate to bounce away
+        ball.vx = -hit.nx * bounceForce;
+        ball.vy = -hit.ny * bounceForce;
+        ball.x -= hit.nx * (ball.r + bumper.r - hit.dist + 2);
+        ball.y -= hit.ny * (ball.r + bumper.r - hit.dist + 2);
+
+        // Score
+        state.comboCount++;
+        state.comboTimer = 120;
+        const comboMult = state.comboCount;
+        const points = bumper.score * comboMult;
+        state.score += points;
+        bumper.hits++;
+        bumper.flash = 15;
+
+        spawnParticles(bumper.x, bumper.y, bumper.glow, 12, 4);
+        state.shakeTimer = 6;
+        state.shakeIntensity = 3;
+
+        if (comboMult > 1) {
+          state.flashText = `${bumper.score}  x${comboMult}`;
+        } else {
+          state.flashText = `${bumper.score}`;
+        }
+        state.flashTimer = 45;
+      }
+    });
+
+    // Flipper collisions
+    state.flippers.forEach(flipper => {
+      const cosA = Math.cos(flipper.angle);
+      const sinA = Math.sin(flipper.angle);
+      const tipX = flipper.pivot.x + cosA * flipper.length;
+      const tipY = flipper.pivot.y + sinA * flipper.length;
+
+      const hit = circleLineHit(ball.x, ball.y, ball.r, flipper.pivot.x, flipper.pivot.y, tipX, tipY);
+      if (hit) {
+        // Determine if flipper is actively moving or already settled
+        const angleDiff = Math.abs(flipper.targetAngle - flipper.angle);
+        const isMoving = angleDiff > 0.005;
+
+        // When flipper is actively lifting and ball is touching the flipper,
+        // apply extra upward force to keep the ball riding on top instead of slipping under.
+        if (flipper.active && isMoving) {
+          ball.vy -= angleDiff * 3;
+        }
+
+        // When flipper is stationary (already up or down), use low restitution
+        // so the ball rolls off gently. When actively swinging, bounce strongly.
+        const restitution = (flipper.active && isMoving) ? 0.7 : 0.15;
+
+        const dot = ball.vx * hit.nx + ball.vy * hit.ny;
+        ball.vx -= 2 * dot * hit.nx * restitution;
+        ball.vy -= 2 * dot * hit.ny * restitution;
+        ball.x += hit.nx * (ball.r - hit.dist + 1);
+        ball.y += hit.ny * (ball.r - hit.dist + 1);
+
+        // Add flipper velocity only when flipper is actively swinging up
+        // Force scales with distance from pivot — tip hits are much stronger.
+        // Launch angle is steeper (more vertical) at the tip, shallower at the pivot.
+        // Horizontal deflection always points toward playfield center.
+        if (flipper.active && isMoving) {
+          const distFactor = 0.3 + hit.t * 0.7; // 0.3 at pivot → 1.0 at tip
+
+          // Direction: left flipper pushes right (1), right flipper pushes left (-1)
+          const side = flipper === state.flippers[0] ? 1 : -1;
+
+          // Vertical dominates at tip for a steeper launch; horizontal dominates
+          // near pivot for a flatter shot — matches real pinball torque.
+          const vertScale = 0.5 + hit.t * 0.5;   // 0.5→1.0
+          const horizScale = 1.0 - hit.t * 0.3;   // 1.0→0.7
+
+          ball.vx += side * FLIPPER_FORCE * 100 * distFactor * horizScale;
+          ball.vy += -FLIPPER_FORCE * 150 * distFactor * vertScale;
+
+        // Tilt detection — cooldown so one bounce only counts once
+        const now = Date.now();
+        if (now - flipper.lastHitTime > 400) {
+          state.flipperSpam += 1;
+          flipper.lastHitTime = now;
+        }
+      }
+    }
+    });
+
+    // Slider box collision
+    if (state.sliderBox) {
+      const box = state.sliderBox;
+      const rectHit = circleRectHit(ball, box);
+      if (rectHit) {
+        // Determine which side was hit
+        const isTopHit = ball.y < box.y + box.h / 2 && ball.vy >= 0;
+        if (isTopHit) {
+          // Top edge — bounce upward with upward push
+          if (box.cooldown > 0) {
+            // Already scored this hit, just push the ball away
+            ball.vy *= -0.8;
+            ball.vy -= 2;
+            ball.y = box.y - ball.r - 1;
+          } else {
+            box.cooldown = 8;
+            ball.vy *= -0.8;
+            ball.vy -= 2;
+            ball.y = box.y - ball.r - 1;
+
+            // Increment counter
+            box.counter++;
+            if (box.counter >= 10) {
+              state.score += 50000;
+              state.bgMessage = '🎆 50,000 🎆';
+              state.bgMessageTimer = 180;
+              box.counter = 0;
+              spawnParticles(box.x + box.w / 2, box.y, '#ffdd44', 20, 5);
+            }
+          }
+        } else {
+          // Left/right/bottom — damping effect (absorbs velocity)
+          const dot = ball.vx * rectHit.nx + ball.vy * rectHit.ny;
+          ball.vx -= 2 * dot * rectHit.nx * 0.2; // low restitution = damping
+          ball.vy -= 2 * dot * rectHit.ny * 0.2;
+          ball.vx *= 0.6; // additional velocity drain
+          ball.vy *= 0.6;
+          ball.x += rectHit.nx * (ball.r - rectHit.dist + 1);
+          ball.y += rectHit.ny * (ball.r - rectHit.dist + 1);
+        }
+      }
+    }
+
+    // Boundary clamps
+    if (ball.x > 460 - ball.r) {
+      ball.x = 460 - ball.r;
+      ball.vx *= -0.5;
+    }
+    if (ball.x < 40 + ball.r) {
+      ball.x = 40 + ball.r;
+      ball.vx *= -0.5;
+    }
+  }
+
+  // Friction (very slight)
+  ball.vx *= 0.999;
+
+  // Trail
+  state.trail.push({ x: ball.x, y: ball.y, life: 1 });
+  if (state.trail.length > 25) state.trail.shift();
+
+  // Check tilt
+  if (state.flipperSpam >= MAX_FLIPPER_SPAM) {
+    state.phase = 'tilt';
+    state.flipperSpam = MAX_FLIPPER_SPAM;
+  }
+
+  // Combo timer
+  if (state.comboTimer > 0) {
+    state.comboTimer--;
+    if (state.comboTimer <= 0) state.comboCount = 0;
+  }
+
+  // Decay bumper cooldowns
+  state.bumpers.forEach(bumper => {
+    if (bumper.cooldown > 0) bumper.cooldown--;
+  });
+
+  // Award extra ball every 100,000 points — uses persistent background message
+  // so it stays visible for 3 seconds and isn't overwritten by score flashes.
+  // Don't overwrite if another award message is already displaying (e.g. slider box).
+  const nextBallThreshold = state.lastBallAwardScore + 100000;
+  if (state.score >= nextBallThreshold) {
+    state.lastBallAwardScore = nextBallThreshold;
+    state.balls++;
+    if (state.bgMessageTimer <= 0) {
+      state.bgMessage = '🎆 EXTRA BALL! 🎆';
+      state.bgMessageTimer = 180; // 3 seconds at 60fps
+    }
+    spawnParticles(240, H / 2, '#ffffff', 30, 6);
+  }
+
+  // Check drain
+  if (ball.y > H + 20) {
+    loseBall();
+  }
+}
+
+function updateFlippers() {
+  state.flippers.forEach(flipper => {
+    flipper.targetAngle = flipper.active ? flipper.activeAngle : flipper.restAngle;
+    const lerpSpeed = 0.35;
+    flipper.angle += (flipper.targetAngle - flipper.angle) * lerpSpeed;
+  });
+}
+
+function updatePlunger() {
+  if (state.phase === 'aiming' && state.plungerFiring) {
+    state.plungerPower = Math.min(state.plungerPower + 0.4, 18);
+  }
+}
+
+function loseBall() {
+  state.balls--;
+  state.comboCount = 0;
+  if (state.balls > 0) {
+    resetBall();
+  } else {
+    state.phase = 'gameover';
+  }
+}
+
+// ── Drawing ────────────────────────────────────────────────────
+function drawBackground() {
+  // Gradient background
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0a0a2e');
+  grad.addColorStop(0.5, '#0d0d1a');
+  grad.addColorStop(1, '#151530');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid lines (subtle)
+  ctx.strokeStyle = 'rgba(50, 50, 120, 0.15)';
+  ctx.lineWidth = 0.5;
+  for (let x = 40; x < 460; x += 30) {
+    ctx.beginPath(); ctx.moveTo(x, 100); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let y = 100; y < H; y += 30) {
+    ctx.beginPath(); ctx.moveTo(40, y); ctx.lineTo(460, y); ctx.stroke();
+  }
+}
+
+function drawWalls() {
+  // Solid walls
+  ctx.strokeStyle = '#4488ff';
+  ctx.lineWidth = 3;
+  ctx.shadowColor = '#4488ff';
+  ctx.shadowBlur = 8;
+  ctx.setLineDash([]);
+  state.walls.forEach(wall => {
+    if (wall.oneWay) return;
+    ctx.beginPath();
+    if (wall.isArc) {
+      ctx.arc(wall.cx, wall.cy, wall.r, wall.startAngle, wall.endAngle, wall.anticlockwise || false);
+    } else {
+      ctx.moveTo(wall.x1, wall.y1);
+      ctx.lineTo(wall.x2, wall.y2);
+    }
+    ctx.stroke();
+  });
+
+  // One-way gates (dashed, dimmer)
+  ctx.strokeStyle = 'rgba(68, 136, 255, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.shadowColor = 'rgba(68, 136, 255, 0.3)';
+  ctx.shadowBlur = 4;
+  ctx.setLineDash([6, 8]);
+  state.walls.forEach(wall => {
+    if (!wall.oneWay) return;
+    ctx.beginPath();
+    ctx.moveTo(wall.x1, wall.y1);
+    ctx.lineTo(wall.x2, wall.y2);
+    ctx.stroke();
+  });
+  ctx.setLineDash([]);
+  ctx.shadowBlur = 0;
+}
+
+function drawBumpers() {
+  state.bumpers.forEach(bumper => {
+    if (bumper.flash > 0) bumper.flash--;
+
+    const flashMult = bumper.flash > 0 ? 1.3 : 1;
+    const r = bumper.r * flashMult;
+
+    // Outer glow
+    ctx.shadowColor = bumper.glow;
+    ctx.shadowBlur = bumper.flash > 0 ? 25 : 12;
+
+    // Body
+    const grad = ctx.createRadialGradient(bumper.x, bumper.y, 0, bumper.x, bumper.y, r);
+    grad.addColorStop(0, bumper.glow);
+    grad.addColorStop(0.7, bumper.color);
+    grad.addColorStop(1, '#1a1a2e');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(bumper.x, bumper.y, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Border
+    ctx.strokeStyle = bumper.glow;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Score text
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#000';
+    ctx.font = 'bold 11px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(bumper.score, bumper.x, bumper.y);
+
+    ctx.shadowBlur = 0;
+  });
+}
+
+function drawFlippers() {
+  state.flippers.forEach(flipper => {
+    const cosA = Math.cos(flipper.angle);
+    const sinA = Math.sin(flipper.angle);
+    const tipX = flipper.pivot.x + cosA * flipper.length;
+    const tipY = flipper.pivot.y + sinA * flipper.length;
+
+    // Glow
+    ctx.shadowColor = flipper.active ? '#66ffff' : '#3388cc';
+    ctx.shadowBlur = flipper.active ? 20 : 8;
+
+    // Flipper body
+    ctx.strokeStyle = flipper.active ? '#88ffff' : '#4499bb';
+    ctx.lineWidth = 14;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(flipper.pivot.x, flipper.pivot.y);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    // Inner highlight
+    ctx.strokeStyle = flipper.active ? '#bbffff' : '#66bbee';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(flipper.pivot.x, flipper.pivot.y);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    // Pivot circle
+    ctx.fillStyle = '#aaddff';
+    ctx.beginPath();
+    ctx.arc(flipper.pivot.x, flipper.pivot.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.shadowBlur = 0;
+  });
+}
+
+function drawBall() {
+  if (!state.ball) return;
+  const ball = state.ball;
+
+  // Trail
+  state.trail.forEach((t, i) => {
+    t.life -= 0.04;
+    if (t.life > 0) {
+      ctx.globalAlpha = t.life * 0.4;
+      const grad = ctx.createRadialGradient(t.x, t.y, 0, t.x, t.y, ball.r * t.life);
+      grad.addColorStop(0, '#aaccff');
+      grad.addColorStop(1, '#2244aa');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, ball.r * t.life, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+  state.trail = state.trail.filter(t => t.life > 0);
+  ctx.globalAlpha = 1;
+
+  // Ball glow
+  ctx.shadowColor = '#6699ff';
+  ctx.shadowBlur = 18;
+
+  // Ball body
+  const ballGrad = ctx.createRadialGradient(ball.x - 3, ball.y - 3, 1, ball.x, ball.y, ball.r);
+  ballGrad.addColorStop(0, '#ffffff');
+  ballGrad.addColorStop(0.4, '#ccddff');
+  ballGrad.addColorStop(1, '#4466aa');
+  ctx.fillStyle = ballGrad;
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Ball outline
+  ctx.strokeStyle = 'rgba(150, 200, 255, 0.6)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+}
+
+function drawPlunger() {
+  if (state.phase !== 'aiming') return;
+
+  const baseX = 442;
+  const baseY = 740;
+
+  // Plunger shaft
+  const shaftHeight = 30 + state.plungerPower * 2;
+  ctx.fillStyle = '#888';
+  ctx.fillRect(baseX - 4, baseY - shaftHeight, 8, shaftHeight);
+
+  // Plunger head
+  ctx.fillStyle = '#ff4444';
+  ctx.shadowColor = '#ff4444';
+  ctx.shadowBlur = state.plungerPower > 10 ? 15 : 5;
+  ctx.fillRect(baseX - 10, baseY - shaftHeight - 8, 20, 10);
+  ctx.shadowBlur = 0;
+
+  // Power bar (positioned just right of the plunger)
+  const barX = 450;
+  const barY = 580;
+  const barW = 12;
+  const barH = 150;
+
+  ctx.fillStyle = '#1a1a2e';
+  ctx.strokeStyle = '#334';
+  ctx.lineWidth = 1;
+  ctx.fillRect(barX, barY, barW, barH);
+  ctx.strokeRect(barX, barY, barW, barH);
+
+  const fillH = (state.plungerPower / 18) * barH;
+  const powerColor = state.plungerPower > 14 ? '#ff3333' : state.plungerPower > 8 ? '#ffaa33' : '#33cc33';
+  ctx.fillStyle = powerColor;
+  ctx.shadowColor = powerColor;
+  ctx.shadowBlur = 8;
+  ctx.fillRect(barX + 1, barY + barH - fillH, barW - 2, fillH);
+  ctx.shadowBlur = 0;
+
+  // "PULL" text
+  ctx.fillStyle = '#aaa';
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('HOLD', baseX, baseY + 20);
+  ctx.fillText('SPACE', baseX, baseY + 36);
+}
+
+function drawHUD() {
+  // Score
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 28px monospace';
+  ctx.textAlign = 'left';
+  ctx.shadowColor = '#4488ff';
+  ctx.shadowBlur = 10;
+  ctx.fillText(`${state.score}`, 52, 70);
+  ctx.shadowBlur = 0;
+
+  // Label
+  ctx.fillStyle = '#6688aa';
+  ctx.font = '10px monospace';
+  ctx.fillText('SCORE', 55, 84);
+
+  // Balls remaining (numeric)
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#6699ff';
+  ctx.shadowColor = '#6699ff';
+  ctx.shadowBlur = 10;
+  ctx.font = 'bold 32px monospace';
+  ctx.fillText(`${state.balls}`, 450, 75);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#6688aa';
+  ctx.font = '10px monospace';
+  ctx.fillText('BALLS', 450, 90);
+
+  // Combo
+  if (state.comboCount > 1 && state.comboTimer > 0) {
+    const alpha = Math.min(state.comboTimer / 30, 1);
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#ffcc33';
+    ctx.font = `bold ${16 + state.comboCount}px monospace`;
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ffcc33';
+    ctx.shadowBlur = 15;
+    ctx.fillText(`COMBO x${state.comboCount}`, 240, 165);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  // Tilt warning
+  if (state.flipperSpam > 3 && state.phase === 'playing') {
+    const blink = Math.sin(Date.now() * 0.01) > 0;
+    if (blink) {
+      ctx.fillStyle = '#ff4444';
+      ctx.font = 'bold 16px monospace';
+      ctx.textAlign = 'center';
+      ctx.shadowColor = '#ff0000';
+      ctx.shadowBlur = 12;
+      ctx.fillText('⚠ TILT WARNING ⚠', 240, 560);
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  // Persistent background message (e.g. EXTRA BALL — stays for 3 seconds)
+  if (state.bgMessageTimer > 0) {
+    state.bgMessageTimer--;
+    const alpha = state.bgMessageTimer > 30 ? 1 : state.bgMessageTimer / 30;
+    ctx.globalAlpha = alpha * 0.7;
+    ctx.fillStyle = '#ffdd44';
+    ctx.font = 'bold 48px monospace';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ffaa00';
+    ctx.shadowBlur = 25;
+    ctx.fillText(state.bgMessage, 240, H / 2);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  // Flash text
+  if (state.flashTimer > 0) {
+    const alpha = state.flashTimer / 45;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 20px monospace';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#fff';
+    ctx.shadowBlur = 10;
+    ctx.fillText(state.flashText, 240, 500 - (45 - state.flashTimer) * 0.5);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+    state.flashTimer--;
+  }
+
+  // Aim phase hint
+  if (state.phase === 'aiming') {
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.font = '14px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('Hold SPACE, then release to fire', 220, 500);
+  }
+
+  // Tilt screen
+  if (state.phase === 'tilt') {
+    ctx.fillStyle = 'rgba(255, 0, 0, 0.15)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = '#ff3333';
+    ctx.font = 'bold 52px monospace';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ff0000';
+    ctx.shadowBlur = 30;
+    ctx.fillText('TILT!', W / 2, H / 2 - 20);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#ffaaaa';
+    ctx.font = '18px monospace';
+    ctx.fillText('Too many rapid flipper hits!', W / 2, H / 2 + 25);
+
+    ctx.fillStyle = '#888';
+    ctx.font = '14px monospace';
+    ctx.fillText('Press R to restart', W / 2, H / 2 + 60);
+  }
+
+  // Game Over screen
+  if (state.phase === 'gameover') {
+    ctx.fillStyle = 'rgba(0, 0, 30, 0.8)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = '#ff4466';
+    ctx.font = 'bold 44px monospace';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ff4466';
+    ctx.shadowBlur = 25;
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 40);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 28px monospace';
+    ctx.fillText(`${state.score}`, W / 2, H / 2 + 15);
+
+    ctx.fillStyle = '#6688aa';
+    ctx.font = '12px monospace';
+    ctx.fillText('FINAL SCORE', W / 2, H / 2 + 35);
+
+    ctx.fillStyle = '#888';
+    ctx.font = '16px monospace';
+    ctx.fillText('Press R to play again', W / 2, H / 2 + 75);
+  }
+}
+
+// ── Decorative Elements ────────────────────────────────────────
+function drawDecorations() {
+  // Title
+  ctx.fillStyle = 'rgba(100, 150, 255, 0.15)';
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('PINBALL', 240, 155);
+
+  // Plunger lane label
+  ctx.fillStyle = 'rgba(100, 100, 150, 0.3)';
+  ctx.font = '9px monospace';
+  ctx.save();
+  ctx.translate(420, 650);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText('PLUNGER', 0, 0);
+  ctx.restore();
+}
+
+// ── Slider Box ─────────────────────────────────────────────────
+function updateSliderBox() {
+  if (!state.sliderBox || state.phase !== 'playing') return;
+  const box = state.sliderBox;
+  box.x += box.vx;
+  if (box.x <= box.minX || box.x >= box.maxX) {
+    box.vx *= -1;
+    // Clamp to bounds
+    box.x = Math.max(box.minX, Math.min(box.maxX, box.x));
+  }
+  // Decay top-hit cooldown
+  if (box.cooldown > 0) box.cooldown--;
+}
+
+function drawSliderBox() {
+  if (!state.sliderBox) return;
+  const box = state.sliderBox;
+
+  ctx.save();
+  ctx.shadowColor = '#ffdd88';
+  ctx.shadowBlur = 16;
+
+  const left = box.x;
+  const top = box.y;
+  const right = box.x + box.w;
+  const bottom = box.y + box.h;
+  const width = box.w;
+  const height = box.h;
+  const centerX = box.x + width / 2;
+  const centerY = box.y + height / 2;
+
+  // Cloud body
+  ctx.fillStyle = '#fff7d6';
+  ctx.strokeStyle = '#ffe2a5';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(left + width * 0.18, bottom);
+  ctx.bezierCurveTo(left - width * 0.05, bottom, left + width * 0.05, top + height * 0.15, left + width * 0.22, top + height * 0.18);
+  ctx.bezierCurveTo(left + width * 0.34, top + height * 0.02, left + width * 0.46, top - height * 0.06, left + width * 0.57, top + height * 0.16);
+  ctx.bezierCurveTo(left + width * 0.70, top + height * 0.00, left + width * 0.85, top + height * 0.10, left + width * 0.82, top + height * 0.24);
+  ctx.bezierCurveTo(right + width * 0.04, top + height * 0.32, right + width * 0.00, bottom, left + width * 0.78, bottom);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+
+  // Smile
+  ctx.strokeStyle = '#aa7b2d';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(centerX, centerY + height * 0.08, width * 0.12, 0.18 * Math.PI, 0.82 * Math.PI);
+  ctx.stroke();
+
+  // Eyes
+  ctx.fillStyle = '#aa7b2d';
+  ctx.beginPath();
+  ctx.arc(centerX - width * 0.12, centerY - height * 0.06, width * 0.04, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(centerX + width * 0.12, centerY - height * 0.06, width * 0.04, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Counter display
+  ctx.fillStyle = '#5d4217';
+  ctx.font = 'bold 12px monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(box.counter + '/10', right - 10, top + height * 0.74);
+
+  ctx.restore();
+}
+
+// ── Main Loop ──────────────────────────────────────────────────
+function update() {
+  updatePlunger();
+  updateFlippers();
+  updateSliderBox();
+  updateBall();
+  updateParticles();
+
+  // Decay flipper spam (0.5 per second → resets after ~30s of no flipper activity)
+  if (state.flipperSpam > 0 && state.phase === 'playing') {
+    state.flipperSpam = Math.max(0, state.flipperSpam - FLIPPER_SPAM_DECAY / 60);
+  }
+
+  // Shake decay
+  if (state.shakeTimer > 0) state.shakeTimer--;
+}
+
+function draw() {
+  ctx.save();
+
+  // Screen shake
+  if (state.shakeTimer > 0) {
+    const sx = (Math.random() - 0.5) * state.shakeIntensity;
+    const sy = (Math.random() - 0.5) * state.shakeIntensity;
+    ctx.translate(sx, sy);
+  }
+
+  drawBackground();
+  drawDecorations();
+  drawWalls();
+  drawBumpers();
+  drawFlippers();
+  drawSliderBox();
+  drawBall();
+  drawParticles();
+  drawPlunger();
+  drawHUD();
+
+  ctx.restore();
+}
+
+function gameLoop() {
+  update();
+  draw();
+  requestAnimationFrame(gameLoop);
+}
+
+// ── Start ──────────────────────────────────────────────────────
+initGame();
+gameLoop();
+</script>
+</body>
+</html>
