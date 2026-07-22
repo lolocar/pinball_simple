@@ -200,7 +200,9 @@ function createWalls() {
     // Plunger lane left wall (upper section)
     { x1: 425, y1: 640, x2: 425, y2: 750 },
     // Plunger lane one-way gate — blocks ball re-entering from playfield
-    { x1: 425, y1: 100, x2: 425, y2: 640, oneWay: true },
+    { x1: 425, y1: 640, x2: 460, y2: 520, oneWay: true },
+    // Plunger lane one-way gate — blocks ball re-entering from playfield
+    // { x1: 425, y1: 100, x2: 425, y2: 640, oneWay: true },
     // Top wall (starts where curved left corner ends)
     { x1: 160, y1: 100, x2: 360, y2: 100 },
     // Top-left curved wall — quarter arc from top wall to left wall
@@ -209,9 +211,9 @@ function createWalls() {
     { isArc: true, cx: 360, cy: 200, r: 100, startAngle: -Math.PI / 2, endAngle: 0 },
     // Angled guides leading to flipper zone
     { x1: 40, y1: 630, x2: 125, y2: 675 },
-    { x1: 420, y1: 630, x2: 335, y2: 675 },
+    { x1: 425, y1: 630, x2: 335, y2: 675 },
     // Drain wall (bottom between flippers)
-    { x1: 100, y1: 750, x2: 390, y2: 740 },
+    { x1: 100, y1: 750, x2: 390, y2: 730 },
   ];
 }
 
@@ -409,7 +411,7 @@ function handleInput(code, pressed, isRepeat) {
 
 function fireBall() {
   state.plungerFiring = false;
-  const power = Math.max(state.plungerPower, 8);
+  const power = Math.max(state.plungerPower, 10);
   state.ball.vy = -power;
   state.ball.vx = -0.5 + Math.random() * 0.3;
   state.plungerPower = 0;
@@ -455,7 +457,18 @@ function updateBall() {
 
     // Wall collisions
     state.walls.forEach(wall => {
-      if (wall.oneWay && ball.vx < 0) return;
+      // One-way: only block if ball is moving toward the wall's blocking direction
+      if (wall.oneWay && !wall.isArc) {
+        const wallDx = wall.x2 - wall.x1, wallDy = wall.y2 - wall.y1;
+        // Normal pointing toward plunger lane (right side)
+        let nOneWay = -wallDy, nOneWayY = wallDx;
+        const wLen = Math.sqrt(nOneWay * nOneWay + nOneWayY * nOneWayY);
+        nOneWay /= wLen; nOneWayY /= wLen;
+        // Allow pass if ball is moving in the direction of (or opposite to) the normal
+        // Block only if ball is moving toward the wall surface
+        const dotVNW = ball.vx * nOneWay + ball.vy * nOneWayY;
+        if (dotVNW < 0) return; // moving in allowed direction, skip collision
+      }
       let hit = null;
       if (wall.isArc) {
         hit = circleArcHit(ball.x, ball.y, ball.r, wall.cx, wall.cy, wall.r, wall.startAngle, wall.endAngle, wall.anticlockwise);
@@ -786,18 +799,6 @@ function updatePlunger() {
 function loseBall() {
   state.balls--;
   state.comboCount = 0;
-  // Reset slot machine on ball loss
-  if (state.slotMachine) {
-    const slot = state.slotMachine;
-    slot.rolling = false;
-    slot.awarded = false;
-    slot.resultText = '';
-    slot.columns = [
-      { index: 0, isStopping: false, stopStartFrame: 0, ballPassed: false },
-      { index: 1, isStopping: false, stopStartFrame: 0, ballPassed: false },
-      { index: 3, isStopping: false, stopStartFrame: 0, ballPassed: false },
-    ];
-  }
   if (state.balls > 0) {
     resetBall();
   } else {
