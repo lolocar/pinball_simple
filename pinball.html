@@ -146,6 +146,7 @@ let state = {
   bgMessageTimer: 0, // persistent background message (not overwritten by score flashes)
   switchMsgPhase: -1, // 0 = show "FULL HOUSE!" 2s, 1 = show "30,000" 2s, -1 = inactive
   sliderBox: null, // moving string box
+  anchor: null, // barrier between flippers
 };
 
 // ── Initialize Objects ─────────────────────────────────────────
@@ -156,7 +157,7 @@ function createFlippers() {
   const restAngleR = Math.PI - 0.2;
   const activeAngleL = -0.6;
   const activeAngleR = Math.PI + 0.6;
-  const length = 85;
+  const length = 75;
 
   return [
     { pivot: leftPivot, length, restAngle: restAngleL, activeAngle: activeAngleL, angle: restAngleL, targetAngle: restAngleL, active: false, lastHitTime: 0 },
@@ -297,6 +298,14 @@ function initGame() {
     counter: 5, // starts at 5, resets at 10 → awards 50,000 points
     cooldown: 0, // prevent rapid re-trigger of top hit
   };
+  // Anchor — round barrier above left flipper tip, blocks ball when active
+  state.anchor = {
+    x: 230,
+    y: 710     ,
+    r: 10,
+    active: false,  // turned on each launch
+    timer: 0,       // countdown frames before deactivating
+  };
   resetBall();
 }
 
@@ -326,6 +335,12 @@ function resetBall() {
 
   // Reset bumper cooldowns
   state.bumpers.forEach(bumper => { bumper.cooldown = 0; });
+
+  // Turn anchor on for each new ball launch
+  if (state.anchor) {
+    state.anchor.active = true;
+    state.anchor.timer = 0;
+  }
 }
 
 // ── Input ──────────────────────────────────────────────────────
@@ -610,6 +625,31 @@ function updateBall() {
       }
     }
 
+    // Anchor collision — acts like a solid wall
+    if (state.anchor && state.anchor.active) {
+      const anc = state.anchor;
+      const dx = ball.x - anc.x;
+      const dy = ball.y - anc.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const minDist = ball.r + anc.r;
+      if (dist < minDist) {
+        const nx = dx / (dist || 1);
+        const ny = dy / (dist || 1);
+        // Always bounce on contact
+        const dot = ball.vx * nx + ball.vy * ny;
+        ball.vx -= 2 * dot * nx * 0.9;
+        ball.vy -= 2 * dot * ny * 0.9;
+        // Always push ball out of anchor surface
+        ball.x = anc.x + nx * minDist;
+        ball.y = anc.y + ny * minDist;
+        // Start 3s countdown (only on first touch per activation)
+        if (state.anchor.timer <= 0) {
+          state.anchor.timer = 180;
+          spawnParticles(anc.x, anc.y, '#ffaa33', 8, 3);
+        }
+      }
+    }
+
     // Boundary clamps
     if (ball.x > 460 - ball.r) {
       ball.x = 460 - ball.r;
@@ -860,6 +900,58 @@ function drawFlippers() {
 
     ctx.shadowBlur = 0;
   });
+}
+
+function drawAnchor() {
+  if (!state.anchor) return;
+  const anc = state.anchor;
+
+  const isActive = anc.active;
+  const bodyColor = isActive ? '#4488ff' : '#555555';
+  const glowColor = isActive ? '#66aaff' : '#666666';
+  const borderColor = isActive ? '#88bbff' : '#777777';
+  const textCol = isActive ? '#ffffff' : '#888888';
+
+  ctx.save();
+  ctx.shadowColor = isActive ? glowColor : 'transparent';
+  ctx.shadowBlur = isActive ? 12 : 0;
+
+  // Body gradient
+  const grad = ctx.createRadialGradient(anc.x, anc.y, 0, anc.x, anc.y, anc.r);
+  grad.addColorStop(0, borderColor);
+  grad.addColorStop(0.7, bodyColor);
+  grad.addColorStop(1, '#1a1a2e');
+  ctx.fillStyle = grad;
+
+  // Circle
+  ctx.beginPath();
+  ctx.arc(anc.x, anc.y, anc.r, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Border
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+
+  // Label
+  let label = '';
+  if (isActive && anc.timer > 0) {
+    // Counting down: 3, 2, 1
+    const secs = Math.ceil(anc.timer / 60);
+    label = secs >= 1 && secs <= 3 ? secs.toString() : '';
+  }
+  // When inactive (gray) — no text
+  if (label) {
+    ctx.fillStyle = textCol;
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, anc.x, anc.y);
+  }
+
+  ctx.restore();
 }
 
 function drawBall() {
@@ -1210,6 +1302,15 @@ function update() {
 
   // Shake decay
   if (state.shakeTimer > 0) state.shakeTimer--;
+
+  // Anchor timer countdown — turns off 3s after first touch
+  if (state.anchor && state.anchor.timer > 0) {
+    state.anchor.timer--;
+    if (state.anchor.timer <= 0) {
+      state.anchor.active = false;
+    }
+  }
+
 }
 
 function draw() {
@@ -1228,6 +1329,7 @@ function draw() {
   drawBumpers();
   drawSwitches();
   drawFlippers();
+  drawAnchor();
   drawSliderBox();
   drawBall();
   drawParticles();
