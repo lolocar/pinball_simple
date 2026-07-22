@@ -293,8 +293,8 @@ function initGame() {
     w: 90,
     h: 30, // 3:1 w:h ratio
     vx: 1.5, // slow left-right movement
-    minX: 180,
-    maxX: 425 - 90, // right edge touches the one-sided wall
+    minX: 40,
+    maxX: 425 - 90,
     counter: 5, // starts at 5, resets at 10 → awards 50,000 points
     cooldown: 0, // prevent rapid re-trigger of top hit
   };
@@ -305,6 +305,25 @@ function initGame() {
     r: 10,
     active: false,  // turned on each launch
     timer: 0,       // countdown frames before deactivating
+  };
+  // Slot machine — 3 columns below the cloud, ball passes through freely
+  state.slotMachine = {
+    x: 160,
+    y: 580,
+    w: 220,
+    h: 50,    
+    items: ['😄',  '🤪', '🤭', '💩', '😍', '🤪', '🤭'],
+    colX: [160, 230, 300],  // center x of each column
+    colW: 55,                // width of each column zone
+    columns: [
+      { index: 0, isStopping: false, stopStartFrame: 0, ballPassed: false },  // 😄
+      { index: 1, isStopping: false, stopStartFrame: 0, ballPassed: false },  // 😍
+      { index: 2, isStopping: false, stopStartFrame: 0, ballPassed: false },  // 🤭
+    ],
+    rolling: false,
+    startFrame: 0,
+    awarded: false,
+    resultText: '',
   };
   resetBall();
 }
@@ -506,7 +525,7 @@ function updateBall() {
       }
     });
 
-    // Check if all switches are on → award and reset
+    // Check if all switches are on → award and reset, trigger slot machine
     if (state.switches.every(s => s.on)) {
       state.score += 30000;
       state.switches.forEach(s => { s.on = false; s.flash = 15; s.cooldown = 120; });
@@ -515,9 +534,23 @@ function updateBall() {
       state.flashText = '30,000';
       state.flashTimer = 45;
       state.switchMsgPhase = 0; // start: FULL HOUSE for 2s, then 30,000 for 2s
-      state.bgMessage = '🎆 FULL HOUSE! 🎆';
+      state.bgMessage = '🎆 SLOT SPIN 🎆';
       state.bgMessageTimer = 120;
       spawnParticles(60, 360, '#ffdd44', 25, 5);
+
+      // Start slot machine rolling
+      if (state.slotMachine) {
+        const slot = state.slotMachine;
+        slot.rolling = true;
+        slot.startFrame = 0;
+        slot.awarded = false;
+        slot.resultText = '';
+        slot.columns.forEach(col => {
+          col.isStopping = false;
+          col.stopStartFrame = 0;
+          col.ballPassed = false;
+        });
+      }
     }
 
     // Flipper collisions
@@ -650,6 +683,37 @@ function updateBall() {
       }
     }
 
+    // Slot machine — ball passes through freely, triggers column deceleration
+    if (state.slotMachine && state.slotMachine.rolling) {
+      const slot = state.slotMachine;
+      const slotTop = slot.y;
+      const slotBottom = slot.y + slot.h;
+      // Check if ball is within slot's vertical zone
+      if (ball.y >= slotTop - ball.r && ball.y <= slotBottom + ball.r) {
+        // Check each column
+        for (let ci = 0; ci < slot.colX.length; ci++) {
+          const col = slot.columns[ci];
+          if (col.isStopping) continue; // already stopping/stopped
+          const colLeft = slot.colX[ci] - slot.colW / 2;
+          const colRight = slot.colX[ci] + slot.colW / 2;
+          if (ball.x >= colLeft - ball.r && ball.x <= colRight + ball.r) {
+            // Ball is in this column's zone — start deceleration
+            col.isStopping = true;
+            col.stopStartFrame = slot.startFrame;
+          }
+        }
+      }
+      // If ball has passed below the slot, finalize any stopping columns
+      if (ball.y > slotBottom + ball.r) {
+        for (let ci = 0; ci < slot.columns.length; ci++) {
+          const col = slot.columns[ci];
+          if (col.isStopping && !col.ballPassed) {
+            col.ballPassed = true;
+          }
+        }
+      }
+    }
+
     // Boundary clamps
     if (ball.x > 460 - ball.r) {
       ball.x = 460 - ball.r;
@@ -722,6 +786,18 @@ function updatePlunger() {
 function loseBall() {
   state.balls--;
   state.comboCount = 0;
+  // Reset slot machine on ball loss
+  if (state.slotMachine) {
+    const slot = state.slotMachine;
+    slot.rolling = false;
+    slot.awarded = false;
+    slot.resultText = '';
+    slot.columns = [
+      { index: 0, isStopping: false, stopStartFrame: 0, ballPassed: false },
+      { index: 1, isStopping: false, stopStartFrame: 0, ballPassed: false },
+      { index: 3, isStopping: false, stopStartFrame: 0, ballPassed: false },
+    ];
+  }
   if (state.balls > 0) {
     resetBall();
   } else {
@@ -1287,11 +1363,173 @@ function drawSliderBox() {
   ctx.restore();
 }
 
+// ── Slot Machine ───────────────────────────────────────────────
+function updateSlotMachine() {
+  if (!state.slotMachine) return;
+  const slot = state.slotMachine;
+
+  if (!slot.rolling) return;
+
+  slot.startFrame++;
+
+  const numItems = slot.items.length;
+  const stopDuration = 60; // frames to decelerate (~1 second)
+  const safetyTimeout = 360; // 6 seconds max rolling
+
+  // Update each rolling column's index
+  const spinInterval = 4; // advance every 4 frames (~15 spins/sec)
+  slot.columns.forEach((col, ci) => {
+    if (!col.isStopping) {
+      if (slot.startFrame % spinInterval === 0) {
+        col.index = (col.index + 1) % numItems;
+      }
+    }
+  });
+
+  // Process stopping columns
+  let allStopped = true;
+  slot.columns.forEach((col, ci) => {
+    if (col.isStopping) {
+      const elapsed = slot.startFrame - col.stopStartFrame;
+      if (elapsed < stopDuration) {
+        // Decelerating — interval increases over time (scaled to spinInterval)
+        const interval = spinInterval * (Math.floor(elapsed / 15) + 1);
+        if (elapsed % interval === 0) {
+          col.index = (col.index + 1) % numItems;
+        }
+        allStopped = false;
+      } else if (!col.ballPassed) {
+        // Still in zone but time's up — stop anyway
+        allStopped = false;
+      }
+      // else: ball passed and time elapsed → stopped
+    } else {
+      allStopped = false;
+    }
+  });
+
+  // Safety timeout — force all columns to stop after 6 seconds
+  if (slot.startFrame >= safetyTimeout) {
+    slot.columns.forEach(col => {
+      col.isStopping = false;
+      col.ballPassed = true;
+    });
+    allStopped = true;
+  }
+
+  // Check awards when all columns have stopped
+  if (allStopped && !slot.awarded) {
+    slot.rolling = false;
+    slot.awarded = true;
+
+    const c0 = slot.items[slot.columns[0].index];
+    const c1 = slot.items[slot.columns[1].index];
+    const c2 = slot.items[slot.columns[2].index];
+
+    // Check for triple matches — only show message on award
+    if (c0 === c1 && c1 === c2) {
+      switch (c0) {
+        case '😄':
+          state.score += 100000;
+          if (state.anchor) state.anchor.active = true;
+          slot.resultText = '😄😄😄  100,000 + 🔵';
+          break;
+        case '😍':
+          state.score += 100000;
+          slot.resultText = '😍😍😍  100,000';
+          break;
+        case '🤪':
+          if (state.anchor) state.anchor.active = true;
+          slot.resultText = '🤪🤪🤪  🔵';
+          break;
+        case '🤭':
+          state.score += 50000;
+          slot.resultText = '🤭🤭🤭  50,000';
+          break;
+        case '💩':
+          if (state.anchor) state.anchor.active = false;
+          slot.resultText = '💩💩💩  ⚫️';
+          break;
+      }
+      // Show result message only on award
+      state.bgMessage = '🎰 ' + slot.resultText + ' 🎰';
+      state.bgMessageTimer = 180;
+      spawnParticles(240, slot.y + slot.h / 2, '#ffdd44', 20, 4);
+    }
+  }
+}
+
+function drawSlotMachine() {
+  if (!state.slotMachine) return;
+  const slot = state.slotMachine;
+
+  ctx.save();
+
+  const centerY = slot.y + slot.h / 2;
+  const boxSize = 50; // square box size
+
+  // Outer frame with glow
+  const isRolling = slot.rolling;
+  ctx.shadowColor = isRolling ? '#ffdd44' : '#444466';
+  ctx.shadowBlur = isRolling ? 15 + Math.sin(slot.startFrame * 0.15) * 8 : 5;
+
+  // Draw individual square boxes for each column
+  slot.colX.forEach((cx, ci) => {
+    const bx = cx - boxSize / 2;
+    const by = centerY - boxSize / 2;
+
+    ctx.fillStyle = '#0d0d1a';
+    ctx.strokeStyle = isRolling ? '#ffcc33' : '#555577';
+    ctx.lineWidth = 2;
+    roundRect(ctx, bx, by, boxSize, boxSize, 4);
+    ctx.fill();
+    ctx.stroke();
+  });
+
+  ctx.shadowBlur = 0;
+
+  // Draw emoji in each box
+  ctx.font = '28px serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  slot.columns.forEach((col, ci) => {
+    const cx = slot.colX[ci];
+    const emoji = slot.items[col.index];
+    ctx.fillText(emoji, cx, centerY + 1);
+  });
+
+  // "SLOT" label at bottom
+  const bottom = slot.y + slot.h;
+  const centerX = slot.x + slot.w / 2;
+  ctx.fillStyle = isRolling ? '#ffcc33' : '#666688';
+  ctx.font = 'bold 8px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('SLOT', centerX, bottom + 8);
+
+  ctx.restore();
+}
+
+// Helper: rounded rectangle path
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
 // ── Main Loop ──────────────────────────────────────────────────
 function update() {
   updatePlunger();
   updateFlippers();
   updateSliderBox();
+  updateSlotMachine();
   updateBall();
   updateParticles();
 
@@ -1331,6 +1569,7 @@ function draw() {
   drawFlippers();
   drawAnchor();
   drawSliderBox();
+  drawSlotMachine();
   drawBall();
   drawParticles();
   drawPlunger();
