@@ -27,7 +27,7 @@ canvas {
 // ── Configuration ──────────────────────────────────────────────
 const W = 480;
 const H = 780;
-const BALL_RADIUS = 10;
+const BALL_RADIUS = 13;
 const GRAVITY = 0.25;
 const MAX_BALLS = 3;
 const MAX_FLIPPER_SPAM = 30; // activations before tilt
@@ -35,7 +35,7 @@ const FLIPPER_SPAM_DECAY = 0.5; // per-second decay
 const FLIPPER_FORCE = 0.18;
 
 // Set to true to enable test keys (1-9 during gameplay to trigger effects)
-const TEST_MODE = false;
+const TEST_MODE = true ;
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -434,7 +434,7 @@ function handleInput(code, pressed, isRepeat) {
     }
   }
 
-  // ── Test Mode: press 1-9 during gameplay to trigger effects ──
+  // ── Test Mode: press 0-9 during gameplay to trigger effects ──
   if (TEST_MODE && state.phase === 'playing' && pressed && !isRepeat) {
     const testEffects = {
       Digit1: { type: 'SCORE2X', label: 'SCORE 2x', emoji: '💰', duration: 720, color: '#ffdd44' },
@@ -446,6 +446,7 @@ function handleInput(code, pressed, isRepeat) {
       Digit7: { type: 'MAGNET_PULL', label: 'MAGNET', emoji: '🧲', duration: 480, color: '#cc44ff' },
       Digit8: { type: 'GRAVITY2X', label: '2x GRAV', emoji: '⬇️', duration: 360, color: '#aa8833' },
       Digit9: { type: 'RAINBOW', label: 'RAINBOW', emoji: '🌈', duration: 1200, color: '#ff8844' },
+      Digit0: { type: 'BIG_BALL', label: 'BIG BALL!', emoji: '🔴', duration: 900, color: '#ff4466' },
     };
     if (testEffects[code]) {
       spawnEffect(testEffects[code]);
@@ -703,6 +704,10 @@ function updateBall() {
     }
   }
 
+  // BIG_BALL — temporarily increase ball radius
+  const ballRadiusMult = hasEffect('BIG_BALL') ? 1.8 : 1;
+  ball.r = BALL_RADIUS * ballRadiusMult;
+
   // Trail
   state.trail.push({ x: ball.x, y: ball.y, life: 1 });
   if (state.trail.length > 25) state.trail.shift();
@@ -887,19 +892,37 @@ function resolveBallSwitches(b) {
     state.bgMessageTimer = 120;
     spawnParticles(60, 360, '#ffdd44', 25, 5);
 
-    // Start slot machine rolling
+    // Start (or re-trigger) slot machine rolling
     if (state.slotMachine) {
       const slot = state.slotMachine;
+      const wasRolling = slot.rolling;
+
       slot.rolling = true;
       slot.cycling = false;
-      slot.startFrame = 0;
       slot.awarded = false;
       slot.resultText = '';
-      slot.columns.forEach(col => {
-        col.isStopping = false;
-        col.stopStartFrame = 0;
-        col.ballPassed = false;
-      });
+
+      if (wasRolling) {
+        // Mid-spin trigger: pick a random triple and spin all columns in sync
+        const midSpinEmojis = ['😍', '😄', '🤭', '🤪', '💩'];
+        slot.midSpinTargetEmoji = midSpinEmojis[Math.floor(Math.random() * midSpinEmojis.length)];
+        slot.columns.forEach(col => {
+          col.isStopping = false;
+          col.stopStartFrame = 0;
+          col.ballPassed = false;
+        });
+      } else {
+        // Fresh spin: reset timer and start from random positions
+        slot.startFrame = 0;
+        slot.midSpinTargetEmoji = null;
+        slot.midSpinPassFrame = undefined;
+        slot.columns.forEach(col => {
+          col.index = Math.floor(Math.random() * slot.items.length);
+          col.isStopping = false;
+          col.stopStartFrame = 0;
+          col.ballPassed = false;
+        });
+      }
     }
   }
 }
@@ -940,17 +963,19 @@ function resolveBallSlotMachine(b) {
 
   // Check if ball is within slot's vertical zone
   if (b.y >= slotTop - b.r && b.y <= slotBottom + b.r) {
-    // Check each column for deceleration
-    let anyStopped = false;
-    for (let ci = 0; ci < slot.colX.length; ci++) {
-      const col = slot.columns[ci];
-      if (col.isStopping) continue;
-      const colLeft = slot.colX[ci] - slot.colW / 2;
-      const colRight = slot.colX[ci] + slot.colW / 2;
-      if (b.x >= colLeft - b.r && b.x <= colRight + b.r) {
-        col.isStopping = true;
-        col.stopStartFrame = slot.startFrame;
-        anyStopped = true;
+    // Check each column for deceleration (skip during mid-spin — columns stay in sync)
+    if (!slot.midSpinTargetEmoji) {
+      let anyStopped = false;
+      for (let ci = 0; ci < slot.colX.length; ci++) {
+        const col = slot.columns[ci];
+        if (col.isStopping) continue;
+        const colLeft = slot.colX[ci] - slot.colW / 2;
+        const colRight = slot.colX[ci] + slot.colW / 2;
+        if (b.x >= colLeft - b.r && b.x <= colRight + b.r) {
+          col.isStopping = true;
+          col.stopStartFrame = slot.startFrame;
+          anyStopped = true;
+        }
       }
     }
 
@@ -958,7 +983,7 @@ function resolveBallSlotMachine(b) {
     const ci0 = slot.columns[0].index;
     const ci1 = slot.columns[1].index;
     const ci2 = slot.columns[2].index;
-    if (ci0 === ci1 && ci1 === ci2 && !slot.cycling) {
+    if (ci0 === ci1 && ci1 === ci2 && !slot.cycling && !slot.midSpinTargetEmoji) {
       slot.cycling = true;
       slot.rolling = false;
       slot.columns.forEach(col => {
@@ -983,6 +1008,7 @@ function resolveBallSlotMachine(b) {
       }
     }
     if (slot.cycling) slot.ballPassed = true;
+    if (slot.midSpinTargetEmoji) slot.midSpinPassFrame = slot.startFrame;
   }
 }
 
@@ -1039,6 +1065,10 @@ function updateGhostBalls() {
         g.vy += ((nearest.y - g.y) / nearDist) * 0.08;
       }
     }
+
+    // Big ball radius
+    const ghostRadiusMult = hasEffect('BIG_BALL') ? 1.8 : 1;
+    g.r = BALL_RADIUS * ghostRadiusMult;
 
     // Speed limit
     const maxSpeed = 20;
@@ -1417,6 +1447,7 @@ function drawBall() {
   // Determine ball colors based on active effects
   const isRainbow = hasEffect('RAINBOW');
   const isGhost = hasEffect('GHOST_BALL');
+  const isBigBall = hasEffect('BIG_BALL');
 
   let glowColor = '#6699ff';
   let highlightColor = '#ffffff';
@@ -1443,11 +1474,20 @@ function drawBall() {
     outlineColor = 'rgba(180, 180, 220, 0.4)';
   }
 
+  // Big ball gets a warm red glow
+  if (isBigBall) {
+    glowColor = '#ff4466';
+    highlightColor = '#ffaaaa';
+    midColor = '#ff6688';
+    darkColor = '#cc2244';
+    outlineColor = 'rgba(255, 100, 150, 0.8)';
+  }
+
   ctx.globalAlpha = isGhost && !isRainbow ? 0.35 : 1;
 
   // Ball glow
   ctx.shadowColor = glowColor;
-  ctx.shadowBlur = 18;
+  ctx.shadowBlur = isBigBall ? 24 : 18;
 
   // Ball body
   const ballGrad = ctx.createRadialGradient(ball.x - 3, ball.y - 3, 1, ball.x, ball.y, ball.r);
@@ -1699,7 +1739,7 @@ function drawHUD() {
     ctx.fillStyle = 'rgba(255, 200, 50, 0.5)';
     ctx.font = '10px monospace';
     ctx.textAlign = 'right';
-    ctx.fillText('[TEST] 1-9: trigger effects', W - 8, H - 8);
+    ctx.fillText('[TEST] 0-9: trigger effects', W - 8, H - 8);
   }
 
   // Tilt screen
@@ -1850,6 +1890,7 @@ const PAIR_EFFECTS = {
   '🤭': { type: 'GHOST_BALL', label: 'GHOST', emoji: '👻', duration: 900, points: 15000, color: '#aaaacc' },
   '🤪': { type: 'HYPER_SPEED', label: 'HYPER!', emoji: '⚡', duration: 300, points: 20000, color: '#ffff44' },
   '💩': { type: 'TINY_BUMPERS', label: 'TINY!', emoji: '🔬', duration: 720, points: 10000, color: '#44ddff' },
+  '😍': { type: 'BIG_BALL', label: 'BIG BALL!', emoji: '🔴', duration: 900, points: 15000, color: '#ff4466' },
 };
 
 // Triple-only effects (beyond the anchor activation all triples get)
@@ -1961,6 +2002,8 @@ function evaluateSlotResult(slot) {
   slot.rolling = false;
   slot.cycling = false;
   slot.awarded = true;
+  slot.midSpinTargetEmoji = null;
+  slot.midSpinPassFrame = undefined;
 
   const c0 = slot.items[slot.columns[0].index];
   const c1 = slot.items[slot.columns[1].index];
@@ -2091,6 +2134,47 @@ function updateSlotMachine() {
     return; // skip rolling logic
   }
 
+  // ── MID-SPIN MODE — spin in sync toward target triple ──
+  if (slot.midSpinTargetEmoji && !slot.awarded) {
+    const midSpinInterval = 4;
+    // All columns advance in sync at full speed
+    if (slot.startFrame % midSpinInterval === 0) {
+      slot.columns.forEach(col => {
+        col.index = (col.index + 1) % numItems;
+      });
+    }
+
+    // Ball passed below → brief deceleration, then land on triple
+    if (slot.midSpinPassFrame !== undefined) {
+      const passElapsed = slot.startFrame - slot.midSpinPassFrame;
+      if (passElapsed < stopDuration) {
+        // Deceleration: slow spin with increasing interval
+        const interval = midSpinInterval * (Math.floor(passElapsed / 15) + 1);
+        if (passElapsed % interval === 0) {
+          slot.columns.forEach(col => {
+            col.index = (col.index + 1) % numItems;
+          });
+        }
+      } else {
+        // Land on target triple
+        const targetIdx = slot.items.indexOf(slot.midSpinTargetEmoji);
+        slot.columns.forEach(col => { col.index = targetIdx; });
+        spawnParticles(240, slot.y + slot.h / 2, '#ffdd44', 30, 6);
+        state.shakeTimer = 10;
+        state.shakeIntensity = 5;
+        evaluateSlotResult(slot);
+      }
+    }
+
+    // Safety timeout
+    if (slot.startFrame >= safetyTimeout + 240) {
+      const targetIdx = slot.items.indexOf(slot.midSpinTargetEmoji);
+      slot.columns.forEach(col => { col.index = targetIdx; });
+      evaluateSlotResult(slot);
+    }
+    return; // skip normal rolling
+  }
+
   // ── NORMAL ROLLING MODE ──
   if (slot.rolling && !slot.awarded) {
     const spinInterval = 4;
@@ -2140,9 +2224,10 @@ function drawSlotMachine() {
   const centerY = slot.y + slot.h / 2;
   const boxSize = 50; // square box size
 
-  // Visual state: cycling/respin > rolling > idle
+  // Visual state: cycling/respin > mid-spin > rolling > idle
   const isRolling = slot.rolling;
   const isRespin = slot.cycling;
+  const isMidSpin = !!slot.midSpinTargetEmoji;
   const isActive = isRolling || isRespin;
 
   // Outer frame with glow
@@ -2151,6 +2236,11 @@ function drawSlotMachine() {
     const hue = (slot.startFrame * 10) % 360;
     ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
     ctx.shadowBlur = 20 + Math.sin(slot.startFrame * 0.4) * 10;
+  } else if (isMidSpin) {
+    // Pulsing gold glow for mid-spin synchronized mode
+    const hue = (slot.startFrame * 6) % 60 + 25; // warm amber-gold range
+    ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+    ctx.shadowBlur = 18 + Math.sin(slot.startFrame * 0.3) * 12;
   } else {
     ctx.shadowColor = isRolling ? '#ffdd44' : '#444466';
     ctx.shadowBlur = isRolling ? 15 + Math.sin(slot.startFrame * 0.15) * 8 : 5;
@@ -2164,6 +2254,9 @@ function drawSlotMachine() {
     ctx.fillStyle = '#0d0d1a';
     if (isRespin) {
       const hue = (slot.startFrame * 12 + ci * 60) % 360;
+      ctx.strokeStyle = `hsl(${hue}, 100%, 75%)`;
+    } else if (isMidSpin) {
+      const hue = (slot.startFrame * 8 + ci * 30) % 60 + 25; // warm amber-gold
       ctx.strokeStyle = `hsl(${hue}, 100%, 75%)`;
     } else {
       ctx.strokeStyle = isRolling ? '#ffcc33' : '#555577';
