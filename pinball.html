@@ -34,6 +34,9 @@ const MAX_FLIPPER_SPAM = 30; // activations before tilt
 const FLIPPER_SPAM_DECAY = 0.5; // per-second decay
 const FLIPPER_FORCE = 0.18;
 
+// Set to true to enable test keys (1-9 during gameplay to trigger effects)
+const TEST_MODE = false;
+
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 canvas.width = W;
@@ -127,6 +130,7 @@ let state = {
   flippers: [null, null],
   bumpers: [],
   switches: [],
+  ghostSwitches: [],
   walls: [],
   drainZones: [],
   plungerPos: 0,
@@ -147,6 +151,10 @@ let state = {
   switchMsgPhase: -1, // 0 = show "SLOT SPIN" 2s, 1 = show "30,000" 2s, -1 = inactive
   sliderBox: null, // moving string box
   anchor: null, // barrier between flippers
+  activeEffects: [], // { id, type, timer, maxTimer, emoji, label }
+  ghostBalls: [], // [{ x, y, vx, vy, r, hue }] — multi-ball extras
+  mainBallDrained: false, // tracks when main ball falls during multi-ball
+  effectCounter: 0, // auto-increment for effect IDs
 };
 
 // ── Initialize Objects ─────────────────────────────────────────
@@ -186,6 +194,23 @@ function createSwitches() {
     r: 16,
     label,
     on: label === '10',
+    flash: 0,
+    cooldown: 0,
+  }));
+}
+
+// G-H-O-S-T switches — column on the right side, drawn as 👻 ghosts (smallest at bottom → biggest at top)
+function createGhostSwitches() {
+  const baseY = 200;
+  const spacing = 55;
+  // 5 ghosts: index 0 = bottom (smallest), index 4 = top (biggest)
+  const sizes = [18, 24, 30, 36, 42]; // emoji font size px
+  return sizes.map((fontSize, i) => ({
+    x: 448,
+    y: baseY + (4 - i) * spacing, // top one first
+    r: 14 + i * 3, // collision radius grows with size
+    fontSize,
+    on: false,
     flash: 0,
     cooldown: 0,
   }));
@@ -278,10 +303,15 @@ function initGame() {
   state.bgMessageTimer = 0;
   state.switchMsgPhase = -1;
   state.shakeTimer = 0;
+  state.activeEffects = [];
+  state.ghostBalls = [];
+  state.mainBallDrained = false;
+  state.effectCounter = 0;
 
   state.flippers = createFlippers();
   state.bumpers = createBumpers();
   state.switches = createSwitches();
+  state.ghostSwitches = createGhostSwitches();
   state.walls = createWalls();
   state.drainZones = createDrainZones();
   state.plungerPos = 0;
@@ -313,7 +343,7 @@ function initGame() {
     x: 160,
     y: 580,
     w: 220,
-    h: 50,    
+    h: 50,
     items: ['😄',  '🤪', '🤭', '💩', '😍', '🤪', '🤭'],
     colX: [160, 230, 300],  // center x of each column
     colW: 55,                // width of each column zone
@@ -323,6 +353,7 @@ function initGame() {
       { index: 2, isStopping: false, stopStartFrame: 0, ballPassed: false },  // 🤭
     ],
     rolling: false,
+    cycling: false,    // true when triggered mid-spin → chaotic re-spin
     startFrame: 0,
     awarded: false,
     resultText: '',
@@ -353,6 +384,8 @@ function resetBall() {
   state.plungerPos = 0;
   state.plungerPower = 0;
   state.plungerFiring = false;
+  state.ghostBalls = []; // clear any leftover multi-ball ghosts
+  state.mainBallDrained = false;
 
   // Reset bumper cooldowns
   state.bumpers.forEach(bumper => { bumper.cooldown = 0; });
@@ -367,7 +400,7 @@ function resetBall() {
 // ── Input ──────────────────────────────────────────────────────
 const keys = {};
 document.addEventListener('keydown', e => {
-  if (['ArrowLeft','ArrowRight','ArrowDown','Space','KeyA','KeyD','KeyR'].includes(e.code)) e.preventDefault();
+  if (['ArrowLeft','ArrowRight','ArrowDown','Space','KeyA','KeyD','KeyR','Digit1','Digit2','Digit3','Digit4','Digit5','Digit6','Digit7','Digit8','Digit9'].includes(e.code)) e.preventDefault();
   keys[e.code] = true;
   handleInput(e.code, true, e.repeat);
 });
@@ -386,15 +419,36 @@ function handleInput(code, pressed, isRepeat) {
     return;
   }
 
-  // Flipper input
+  // Flipper input (FLIPPER_SWAP reverses controls!)
   if (state.phase === 'playing') {
+    const swapped = hasEffect('FLIPPER_SWAP');
     if (code === 'ArrowLeft' || code === 'KeyA') {
-      state.flippers[0].active = pressed;
-      if (pressed && !isRepeat) rotateSwitches(1);
+      const target = swapped ? state.flippers[1] : state.flippers[0];
+      target.active = pressed;
+      if (pressed && !isRepeat) rotateSwitches(swapped ? -1 : 1);
     }
     if (code === 'ArrowRight' || code === 'KeyD') {
-      state.flippers[1].active = pressed;
-      if (pressed && !isRepeat) rotateSwitches(-1);
+      const target = swapped ? state.flippers[0] : state.flippers[1];
+      target.active = pressed;
+      if (pressed && !isRepeat) rotateSwitches(swapped ? 1 : -1);
+    }
+  }
+
+  // ── Test Mode: press 1-9 during gameplay to trigger effects ──
+  if (TEST_MODE && state.phase === 'playing' && pressed && !isRepeat) {
+    const testEffects = {
+      Digit1: { type: 'SCORE2X', label: 'SCORE 2x', emoji: '💰', duration: 720, color: '#ffdd44' },
+      Digit2: { type: 'SCORE3X', label: 'SCORE 3x', emoji: '💰', duration: 720, color: '#ffdd44' },
+      Digit3: { type: 'GHOST_BALL', label: 'GHOST', emoji: '👻', duration: 1800, color: '#aaaacc' },
+      Digit4: { type: 'HYPER_SPEED', label: 'HYPER!', emoji: '⚡', duration: 300, color: '#ffff44' },
+      Digit5: { type: 'FLIPPER_SWAP', label: 'SWAP!', emoji: '🔄', duration: 360, color: '#ff6644' },
+      Digit6: { type: 'MULTI_BALL', label: 'MULTI-BALL!', emoji: '🎱🎱🎱', duration: 0, color: '#44ff44' },
+      Digit7: { type: 'MAGNET_PULL', label: 'MAGNET', emoji: '🧲', duration: 480, color: '#cc44ff' },
+      Digit8: { type: 'GRAVITY2X', label: '2x GRAV', emoji: '⬇️', duration: 360, color: '#aa8833' },
+      Digit9: { type: 'RAINBOW', label: 'RAINBOW', emoji: '🌈', duration: 1200, color: '#ff8844' },
+    };
+    if (testEffects[code]) {
+      spawnEffect(testEffects[code]);
     }
   }
 
@@ -423,11 +477,13 @@ const PHYSICS_SUBSTEPS = 16;
 
 function updateBall() {
   if (state.phase !== 'playing') return;
+  if (state.mainBallDrained) return; // multi-ball: main ball already fell, ghosts continue
 
   const ball = state.ball;
 
-  // Apply gravity
-  ball.vy += GRAVITY;
+  // Apply gravity (doubled by GRAVITY2X effect)
+  const gravityMult = hasEffect('GRAVITY2X') ? 2 : 1;
+  ball.vy += GRAVITY * gravityMult;
 
   // Speed limit
   const maxSpeed = 20;
@@ -484,87 +540,13 @@ function updateBall() {
       }
     });
 
-    // Bumper collisions — static check only
-    // Distance is clamped to ball.r (10px) per substep, and bumper radii are 20+.
-    // The ball can never tunnel through in one substep, so a swept test is unnecessary.
-    state.bumpers.forEach(bumper => {
-      // Cooldown prevents the same bumper from re-triggering multiple times per hit
-      // (ball can still overlap for a few substeps after the bounce velocity applies)
-      if (bumper.cooldown > 0) return;
+    // Bumper collisions — shared helper, returns hit bumper for scoring
+    resolveBallBumpers(ball, false);
 
-      const hit = circleCircleHit({ x: ball.x, y: ball.y, r: ball.r }, bumper);
-      if (hit) {
-        bumper.cooldown = 8; // skip next 8 substeps (~0.5 seconds at 60fps)
-        const bounceForce = 8 + Math.random() * 2;
-        // hit.nx/ny points from ball to bumper, so negate to bounce away
-        ball.vx = -hit.nx * bounceForce;
-        ball.vy = -hit.ny * bounceForce;
-        ball.x -= hit.nx * (ball.r + bumper.r - hit.dist + 2);
-        ball.y -= hit.ny * (ball.r + bumper.r - hit.dist + 2);
-
-        // Score
-        state.comboCount++;
-        state.comboTimer = 120;
-        const comboMult = state.comboCount;
-        const points = bumper.score * comboMult;
-        state.score += points;
-        bumper.hits++;
-        bumper.flash = 15;
-
-        spawnParticles(bumper.x, bumper.y, bumper.glow, 12, 4);
-        state.shakeTimer = 6;
-        state.shakeIntensity = 3;
-
-        if (comboMult > 1) {
-          state.flashText = `${bumper.score}  x${comboMult}`;
-        } else {
-          state.flashText = `${bumper.score}`;
-        }
-        state.flashTimer = 45;
-      }
-    });
-
-    // Switch collisions — ball passes through, switch lights up
-    state.switches.forEach(sw => {
-      // Always decrement cooldown so it can expire after a reward
-      if (sw.cooldown > 0) sw.cooldown--;
-      if (sw.on || sw.cooldown > 0) return;
-      const hit = circleCircleHit({ x: ball.x, y: ball.y, r: ball.r }, sw);
-      if (hit) {
-        sw.on = true;
-        sw.flash = 20;
-        sw.cooldown = 20; // prevent multi-trigger per pass
-        spawnParticles(sw.x, sw.y, '#ffdd44', 8, 3);
-      }
-    });
-
-    // Check if all switches are on → award and reset, trigger slot machine
-    if (state.switches.every(s => s.on)) {
-      state.score += 30000;
-      state.switches.forEach(s => { s.on = false; s.flash = 15; s.cooldown = 120; });
-      // Push ball right into the playfield so it doesn't re-trigger immediately
-      ball.vx = Math.abs(ball.vx) + 3;
-      state.flashText = '30,000';
-      state.flashTimer = 45;
-      state.switchMsgPhase = 0; // start: FULL HOUSE for 2s, then 30,000 for 2s
-      state.bgMessage = '🎆 SLOT SPIN 🎆';
-      state.bgMessageTimer = 120;
-      spawnParticles(60, 360, '#ffdd44', 25, 5);
-
-      // Start slot machine rolling
-      if (state.slotMachine) {
-        const slot = state.slotMachine;
-        slot.rolling = true;
-        slot.startFrame = 0;
-        slot.awarded = false;
-        slot.resultText = '';
-        slot.columns.forEach(col => {
-          col.isStopping = false;
-          col.stopStartFrame = 0;
-          col.ballPassed = false;
-        });
-      }
-    }
+    // Switch / ghost-switch / slot collisions — shared helpers
+    resolveBallSwitches(ball);
+    resolveBallGhostSwitches(ball);
+    resolveBallSlotMachine(ball);
 
     // Flipper collisions
     state.flippers.forEach(flipper => {
@@ -575,18 +557,13 @@ function updateBall() {
 
       const hit = circleLineHit(ball.x, ball.y, ball.r, flipper.pivot.x, flipper.pivot.y, tipX, tipY);
       if (hit) {
-        // Determine if flipper is actively moving or already settled
         const angleDiff = Math.abs(flipper.targetAngle - flipper.angle);
         const isMoving = angleDiff > 0.005;
 
-        // When flipper is actively lifting and ball is touching the flipper,
-        // apply extra upward force to keep the ball riding on top instead of slipping under.
         if (flipper.active && isMoving) {
           ball.vy -= angleDiff * 3;
         }
 
-        // When flipper is stationary (already up or down), use low restitution
-        // so the ball rolls off gently. When actively swinging, bounce strongly.
         const restitution = (flipper.active && isMoving) ? 0.7 : 0.15;
 
         const dot = ball.vx * hit.nx + ball.vy * hit.ny;
@@ -595,25 +572,16 @@ function updateBall() {
         ball.x += hit.nx * (ball.r - hit.dist + 1);
         ball.y += hit.ny * (ball.r - hit.dist + 1);
 
-        // Add flipper velocity only when flipper is actively swinging up
-        // Force scales with distance from pivot — tip hits are much stronger.
-        // Launch angle is steeper (more vertical) at the tip, shallower at the pivot.
-        // Horizontal deflection always points toward playfield center.
         if (flipper.active && isMoving) {
-          const distFactor = 0.3 + hit.t * 0.7; // 0.3 at pivot → 1.0 at tip
-
-          // Direction: left flipper pushes right (1), right flipper pushes left (-1)
+          const distFactor = 0.3 + hit.t * 0.7;
           const side = flipper === state.flippers[0] ? 1 : -1;
-
-          // Vertical dominates at tip for a steeper launch; horizontal dominates
-          // near pivot for a flatter shot — matches real pinball torque.
-          const vertScale = 0.5 + hit.t * 0.5;   // 0.5→1.0
-          const horizScale = 1.0 - hit.t * 0.3;   // 1.0→0.7
+          const vertScale = 0.5 + hit.t * 0.5;
+          const horizScale = 1.0 - hit.t * 0.3;
 
           ball.vx += side * FLIPPER_FORCE * 100 * distFactor * horizScale;
           ball.vy += -FLIPPER_FORCE * 150 * distFactor * vertScale;
 
-        // Tilt detection — cooldown so one bounce only counts once
+        // Tilt detection
         const now = Date.now();
         if (now - flipper.lastHitTime > 400) {
           state.flipperSpam += 1;
@@ -624,7 +592,7 @@ function updateBall() {
     });
 
     // Slider box collision
-    if (state.sliderBox) {
+    if (state.sliderBox && !hasEffect('GHOST_BALL')) {
       const box = state.sliderBox;
       const rectHit = circleRectHit(ball, box);
       if (rectHit) {
@@ -634,7 +602,6 @@ function updateBall() {
         const hw = box.w / 2, hh = box.h / 2;
 
         if (absDy > absDx * (hh / hw) && dy < 0) {
-          // Top edge — bounce upward
           if (box.cooldown > 0) {
             ball.vy *= -0.8; ball.vy -= 2;
             ball.y = box.y - ball.r - 1;
@@ -644,7 +611,7 @@ function updateBall() {
             ball.y = box.y - ball.r - 1;
             box.counter++;
             if (box.counter >= 10) {
-              state.score += 50000;
+              state.score += 50000 * getScoreMult();
               state.bgMessage = '🎆 50,000 🎆';
               state.bgMessageTimer = 180;
               box.counter = 0;
@@ -652,7 +619,6 @@ function updateBall() {
             }
           }
         } else if (absDy > absDx * (hh / hw) && dy > 0) {
-          // Bottom edge — damping (absorbs velocity)
           const dot = ball.vx * rectHit.nx + ball.vy * rectHit.ny;
           ball.vx -= 2 * dot * rectHit.nx * 0.2;
           ball.vy -= 2 * dot * rectHit.ny * 0.2;
@@ -661,7 +627,6 @@ function updateBall() {
           ball.x += rectHit.nx * (ball.r - rectHit.dist + 1);
           ball.y += rectHit.ny * (ball.r - rectHit.dist + 1);
         } else {
-          // Left / right edge — bounce ball away
           const dot = ball.vx * rectHit.nx + ball.vy * rectHit.ny;
           ball.vx -= 2 * dot * rectHit.nx * 0.7;
           ball.vy -= 2 * dot * rectHit.ny * 0.7;
@@ -671,7 +636,7 @@ function updateBall() {
       }
     }
 
-    // Anchor collision — acts like a solid wall
+    // Anchor collision
     if (state.anchor && state.anchor.active) {
       const anc = state.anchor;
       const dx = ball.x - anc.x;
@@ -681,48 +646,22 @@ function updateBall() {
       if (dist < minDist) {
         const nx = dx / (dist || 1);
         const ny = dy / (dist || 1);
-        // Always bounce on contact
-        const dot = ball.vx * nx + ball.vy * ny;
-        ball.vx -= 2 * dot * nx * 0.9;
-        ball.vy -= 2 * dot * ny * 0.9;
-        // Always push ball out of anchor surface
         ball.x = anc.x + nx * minDist;
         ball.y = anc.y + ny * minDist;
-        // Start 3s countdown (only on first touch per activation)
-        if (state.anchor.timer <= 0) {
-          state.anchor.timer = 180;
-          spawnParticles(anc.x, anc.y, '#ffaa33', 8, 3);
-        }
-      }
-    }
 
-    // Slot machine — ball passes through freely, triggers column deceleration
-    if (state.slotMachine && state.slotMachine.rolling) {
-      const slot = state.slotMachine;
-      const slotTop = slot.y;
-      const slotBottom = slot.y + slot.h;
-      // Check if ball is within slot's vertical zone
-      if (ball.y >= slotTop - ball.r && ball.y <= slotBottom + ball.r) {
-        // Check each column
-        for (let ci = 0; ci < slot.colX.length; ci++) {
-          const col = slot.columns[ci];
-          if (col.isStopping) continue; // already stopping/stopped
-          const colLeft = slot.colX[ci] - slot.colW / 2;
-          const colRight = slot.colX[ci] + slot.colW / 2;
-          if (ball.x >= colLeft - ball.r && ball.x <= colRight + ball.r) {
-            // Ball is in this column's zone — start deceleration
-            col.isStopping = true;
-            col.stopStartFrame = slot.startFrame;
-          }
+        if (anc.timer > 0) {
+          const bounceForce = 6;
+          ball.vx = nx * bounceForce;
+          ball.vy = ny * bounceForce;
+          spawnParticles(anc.x, anc.y, '#ffaa33', 5, 2);
+        } else {
+          const dot = ball.vx * nx + ball.vy * ny;
+          ball.vx -= 2 * dot * nx * 0.9;
+          ball.vy -= 2 * dot * ny * 0.9;
         }
-      }
-      // If ball has passed below the slot, finalize any stopping columns
-      if (ball.y > slotBottom + ball.r) {
-        for (let ci = 0; ci < slot.columns.length; ci++) {
-          const col = slot.columns[ci];
-          if (col.isStopping && !col.ballPassed) {
-            col.ballPassed = true;
-          }
+        if (anc.timer <= 0) {
+          anc.timer = 180;
+          spawnParticles(anc.x, anc.y, '#ffaa33', 10, 3);
         }
       }
     }
@@ -740,6 +679,29 @@ function updateBall() {
 
   // Friction (very slight)
   ball.vx *= 0.999;
+
+  // HYPER_SPEED — push ball toward its current direction for extra velocity
+  if (hasEffect('HYPER_SPEED')) {
+    const spd = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+    if (spd > 0.5) {
+      ball.vx += (ball.vx / spd) * 0.15;
+      ball.vy += (ball.vy / spd) * 0.15;
+    }
+  }
+
+  // MAGNET_PULL — gently attract ball toward nearest bumper
+  if (hasEffect('MAGNET_PULL')) {
+    let nearest = null, nearDist = Infinity;
+    state.bumpers.forEach(b => {
+      const dx = b.x - ball.x, dy = b.y - ball.y;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d < nearDist) { nearDist = d; nearest = b; }
+    });
+    if (nearest && nearDist > 10) {
+      ball.vx += ((nearest.x - ball.x) / nearDist) * 0.08;
+      ball.vy += ((nearest.y - ball.y) / nearDist) * 0.08;
+    }
+  }
 
   // Trail
   state.trail.push({ x: ball.x, y: ball.y, life: 1 });
@@ -762,23 +724,374 @@ function updateBall() {
     if (bumper.cooldown > 0) bumper.cooldown--;
   });
 
-  // Award extra ball every 100,000 points — uses persistent background message
+  // Award extra ball — threshold doubles each time (100k → 200k → 400k → 800k → ...)
   // so it stays visible for 3 seconds and isn't overwritten by score flashes.
-  // Don't overwrite if another award message is already displaying (e.g. slider box).
-  const nextBallThreshold = state.lastBallAwardScore + 100000;
+  const currentGap = state.lastBallAwardScore === 0 ? 100000 : state.lastBallAwardScore;
+  const nextBallThreshold = state.lastBallAwardScore + currentGap;
   if (state.score >= nextBallThreshold) {
     state.lastBallAwardScore = nextBallThreshold;
     state.balls++;
+    const nextGap = nextBallThreshold;
     if (state.bgMessageTimer <= 0) {
-      state.bgMessage = '🎆 EXTRA BALL! 🎆';
-      state.bgMessageTimer = 180; // 3 seconds at 60fps
+      state.bgMessage = `🎆 EXTRA BALL! 🎆`;
+      state.bgMessageTimer = 180;
     }
     spawnParticles(240, H / 2, '#ffffff', 30, 6);
   }
 
-  // Check drain
+  // Check drain — only count as lost when ALL balls (main + ghosts) are gone
   if (ball.y > H + 20) {
-    loseBall();
+    if (state.ghostBalls.length > 0) {
+      state.mainBallDrained = true;
+    } else {
+      loseBall();
+    }
+  }
+}
+
+// ── Ghost Ball (Multi-Ball) ────────────────────────────────────
+function resolveBallWalls(b) {
+  state.walls.forEach(wall => {
+    if (wall.oneWay && !wall.isArc) {
+      const wallDx = wall.x2 - wall.x1, wallDy = wall.y2 - wall.y1;
+      let nOneWay = -wallDy, nOneWayY = wallDx;
+      const wLen = Math.sqrt(nOneWay * nOneWay + nOneWayY * nOneWayY);
+      nOneWay /= wLen; nOneWayY /= wLen;
+      if (b.vx * nOneWay + b.vy * nOneWayY < 0) return;
+    }
+    let hit = null;
+    if (wall.isArc) {
+      hit = circleArcHit(b.x, b.y, b.r, wall.cx, wall.cy, wall.r, wall.startAngle, wall.endAngle, wall.anticlockwise);
+    } else {
+      hit = circleLineHit(b.x, b.y, b.r, wall.x1, wall.y1, wall.x2, wall.y2);
+    }
+    if (hit) {
+      const dot = b.vx * hit.nx + b.vy * hit.ny;
+      b.vx -= 2 * dot * hit.nx * 0.6;
+      b.vy -= 2 * dot * hit.ny * 0.6;
+      b.x += hit.nx * (b.r - hit.dist + 1);
+      b.y += hit.ny * (b.r - hit.dist + 1);
+    }
+  });
+}
+
+function resolveBallBumpers(b, isGhost) {
+  let hitBumper = null;
+  state.bumpers.forEach(bumper => {
+    if (bumper.cooldown > 0) return;
+    const hit = circleCircleHit({ x: b.x, y: b.y, r: b.r }, bumper);
+    if (hit) {
+      bumper.cooldown = 8;
+      const turboMult = hasEffect('TURBO_BOUNCE') ? 1.5 : 1;
+      const bounceForce = (8 + Math.random() * 2) * turboMult;
+      b.vx = -hit.nx * bounceForce;
+      b.vy = -hit.ny * bounceForce;
+      b.x -= hit.nx * (b.r + bumper.r - hit.dist + 2);
+      b.y -= hit.ny * (b.r + bumper.r - hit.dist + 2);
+      bumper.flash = 10;
+      spawnParticles(bumper.x, bumper.y, bumper.glow, 6, 3);
+      hitBumper = bumper;
+    }
+  });
+  // Ghost balls also score — but only once per substep
+  if (hitBumper && !isGhost) {
+    scoreBumperHit(hitBumper);
+  }
+  return hitBumper;
+}
+
+function resolveBallFlippers(b) {
+  state.flippers.forEach(flipper => {
+    const cosA = Math.cos(flipper.angle);
+    const sinA = Math.sin(flipper.angle);
+    const tipX = flipper.pivot.x + cosA * flipper.length;
+    const tipY = flipper.pivot.y + sinA * flipper.length;
+
+    const hit = circleLineHit(b.x, b.y, b.r, flipper.pivot.x, flipper.pivot.y, tipX, tipY);
+    if (hit) {
+      // Determine if flipper is actively moving or already settled
+      const angleDiff = Math.abs(flipper.targetAngle - flipper.angle);
+      const isMoving = angleDiff > 0.005;
+
+      // Extra upward force when flipper is lifting
+      if (flipper.active && isMoving) {
+        b.vy -= angleDiff * 3;
+      }
+
+      // High restitution on active swing, low on stationary flipper
+      const restitution = (flipper.active && isMoving) ? 0.7 : 0.15;
+
+      const dot = b.vx * hit.nx + b.vy * hit.ny;
+      b.vx -= 2 * dot * hit.nx * restitution;
+      b.vy -= 2 * dot * hit.ny * restitution;
+      b.x += hit.nx * (b.r - hit.dist + 1);
+      b.y += hit.ny * (b.r - hit.dist + 1);
+
+      // Flipper velocity — force scales with distance from pivot
+      if (flipper.active && isMoving) {
+        const distFactor = 0.3 + hit.t * 0.7;
+        const side = flipper === state.flippers[0] ? 1 : -1;
+        const vertScale = 0.5 + hit.t * 0.5;
+        const horizScale = 1.0 - hit.t * 0.3;
+
+        b.vx += side * FLIPPER_FORCE * 100 * distFactor * horizScale;
+        b.vy += -FLIPPER_FORCE * 150 * distFactor * vertScale;
+      }
+    }
+  });
+}
+
+function resolveBallObstacles(b) {
+  // Slider box — ghost balls pass through, main ball handled above (skips during GHOST_BALL effect)
+  // Anchor
+  if (state.anchor && state.anchor.active) {
+    const anc = state.anchor;
+    const dx = b.x - anc.x, dy = b.y - anc.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < b.r + anc.r) {
+      const nx = dx / (dist || 1), ny = dy / (dist || 1);
+      const dot = b.vx * nx + b.vy * ny;
+      b.vx -= 2 * dot * nx * 0.7;
+      b.vy -= 2 * dot * ny * 0.7;
+      b.x = anc.x + nx * (b.r + anc.r);
+      b.y = anc.y + ny * (b.r + anc.r);
+    }
+  }
+}
+
+// ── Shared collision helpers (main ball + ghost balls) ──────────
+
+function resolveBallSwitches(b) {
+  state.switches.forEach(sw => {
+    if (sw.cooldown > 0) sw.cooldown--;
+    if (sw.on || sw.cooldown > 0) return;
+    const hit = circleCircleHit({ x: b.x, y: b.y, r: b.r }, sw);
+    if (hit) {
+      sw.on = true;
+      sw.flash = 20;
+      sw.cooldown = 20;
+      spawnParticles(sw.x, sw.y, '#ffdd44', 8, 3);
+    }
+  });
+
+  // Check if all switches are on → award and reset, trigger slot machine
+  if (state.switches.every(s => s.on)) {
+    state.score += 30000 * getScoreMult();
+    state.switches.forEach(s => { s.on = false; s.flash = 15; s.cooldown = 120; });
+    // Push ball right into the playfield so it doesn't re-trigger immediately
+    b.vx = Math.abs(b.vx) + 3;
+    state.flashText = '30,000';
+    state.flashTimer = 45;
+    state.switchMsgPhase = 0;
+    state.bgMessage = '🎆 SLOT SPIN 🎆';
+    state.bgMessageTimer = 120;
+    spawnParticles(60, 360, '#ffdd44', 25, 5);
+
+    // Start slot machine rolling
+    if (state.slotMachine) {
+      const slot = state.slotMachine;
+      slot.rolling = true;
+      slot.cycling = false;
+      slot.startFrame = 0;
+      slot.awarded = false;
+      slot.resultText = '';
+      slot.columns.forEach(col => {
+        col.isStopping = false;
+        col.stopStartFrame = 0;
+        col.ballPassed = false;
+      });
+    }
+  }
+}
+
+function resolveBallGhostSwitches(b) {
+  state.ghostSwitches.forEach(sw => {
+    if (sw.cooldown > 0) sw.cooldown--;
+    if (sw.on || sw.cooldown > 0) return;
+    const hit = circleCircleHit({ x: b.x, y: b.y, r: b.r }, sw);
+    if (hit) {
+      sw.on = true;
+      sw.flash = 20;
+      sw.cooldown = 20;
+      spawnParticles(sw.x, sw.y, '#aaaaff', 8, 3);
+    }
+  });
+
+  // Check if all ghost switches are on → trigger GHOST mode 30s
+  if (state.ghostSwitches.every(s => s.on)) {
+    state.ghostSwitches.forEach(s => { s.on = false; s.flash = 15; s.cooldown = 180; });
+    state.score += 50000 * getScoreMult();
+    spawnEffect({ type: 'GHOST_BALL', label: 'GHOST', emoji: '👻', duration: 1800, color: '#aaaacc' });
+    state.flashText = 'GHOST MODE!';
+    state.flashTimer = 45;
+    state.bgMessage = '👻 GHOST MODE! 👻';
+    state.bgMessageTimer = 120;
+    spawnParticles(445, 300, '#aaaaff', 30, 5);
+    state.shakeTimer = 10;
+    state.shakeIntensity = 4;
+  }
+}
+
+function resolveBallSlotMachine(b) {
+  if (!state.slotMachine || (!state.slotMachine.rolling && !state.slotMachine.cycling)) return;
+  const slot = state.slotMachine;
+  const slotTop = slot.y;
+  const slotBottom = slot.y + slot.h;
+
+  // Check if ball is within slot's vertical zone
+  if (b.y >= slotTop - b.r && b.y <= slotBottom + b.r) {
+    // Check each column for deceleration
+    let anyStopped = false;
+    for (let ci = 0; ci < slot.colX.length; ci++) {
+      const col = slot.columns[ci];
+      if (col.isStopping) continue;
+      const colLeft = slot.colX[ci] - slot.colW / 2;
+      const colRight = slot.colX[ci] + slot.colW / 2;
+      if (b.x >= colLeft - b.r && b.x <= colRight + b.r) {
+        col.isStopping = true;
+        col.stopStartFrame = slot.startFrame;
+        anyStopped = true;
+      }
+    }
+
+    // Check for triple alignment mid-spin → trigger chaotic re-spin mode!
+    const ci0 = slot.columns[0].index;
+    const ci1 = slot.columns[1].index;
+    const ci2 = slot.columns[2].index;
+    if (ci0 === ci1 && ci1 === ci2 && !slot.cycling) {
+      slot.cycling = true;
+      slot.rolling = false;
+      slot.columns.forEach(col => {
+        col.isStopping = false;
+        col.stopStartFrame = 0;
+        col.ballPassed = false;
+      });
+      state.bgMessage = '🎰 RESPIN! 🎰';
+      state.bgMessageTimer = 45;
+      spawnParticles(240, slot.y + slot.h / 2, '#ffffff', 20, 4);
+      state.shakeTimer = 8;
+      state.shakeIntensity = 4;
+    }
+  }
+
+  // Ball passed below → mark columns done
+  if (b.y > slotBottom + b.r) {
+    for (let ci = 0; ci < slot.columns.length; ci++) {
+      const col = slot.columns[ci];
+      if (col.isStopping && !col.ballPassed) {
+        col.ballPassed = true;
+      }
+    }
+    if (slot.cycling) slot.ballPassed = true;
+  }
+}
+
+// Bumper scoring helper — called after resolveBallBumpers to credit points
+function scoreBumperHit(bumper) {
+  const scoreMult = getScoreMult();
+  state.comboCount++;
+  state.comboTimer = 120;
+  const comboMult = state.comboCount;
+  const points = bumper.score * comboMult * scoreMult;
+  state.score += points;
+  bumper.hits++;
+  bumper.flash = 15;
+
+  spawnParticles(bumper.x, bumper.y, bumper.glow, 12, 4);
+  state.shakeTimer = 6;
+  state.shakeIntensity = 3;
+
+  if (comboMult > 1) {
+    state.flashText = `${bumper.score}  x${comboMult}`;
+  } else {
+    state.flashText = `${bumper.score}`;
+  }
+  state.flashTimer = 45;
+}
+
+function updateGhostBalls() {
+  const gravityMult = hasEffect('GRAVITY2X') ? 2 : 1;
+  for (let i = state.ghostBalls.length - 1; i >= 0; i--) {
+    const g = state.ghostBalls[i];
+
+    // Gravity
+    g.vy += GRAVITY * gravityMult;
+
+    // Hyper speed boost
+    if (hasEffect('HYPER_SPEED')) {
+      const spd = Math.sqrt(g.vx * g.vx + g.vy * g.vy);
+      if (spd > 0.5) {
+        g.vx += (g.vx / spd) * 0.15;
+        g.vy += (g.vy / spd) * 0.15;
+      }
+    }
+
+    // Magnet pull
+    if (hasEffect('MAGNET_PULL')) {
+      let nearest = null, nearDist = Infinity;
+      state.bumpers.forEach(bumper => {
+        const dx = bumper.x - g.x, dy = bumper.y - g.y;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        if (d < nearDist) { nearDist = d; nearest = bumper; }
+      });
+      if (nearest && nearDist > 10) {
+        g.vx += ((nearest.x - g.x) / nearDist) * 0.08;
+        g.vy += ((nearest.y - g.y) / nearDist) * 0.08;
+      }
+    }
+
+    // Speed limit
+    const maxSpeed = 20;
+    const speed = Math.sqrt(g.vx * g.vx + g.vy * g.vy);
+    if (speed > maxSpeed) {
+      g.vx = (g.vx / speed) * maxSpeed;
+      g.vy = (g.vy / speed) * maxSpeed;
+    }
+
+    // Sub-stepping — prevents tunneling through thin walls at high speed
+    for (let s = 0; s < PHYSICS_SUBSTEPS; s++) {
+      const subVx = g.vx / PHYSICS_SUBSTEPS;
+      const subVy = g.vy / PHYSICS_SUBSTEPS;
+
+      // Clamp sub-step distance to ball radius
+      const subSpeed = Math.sqrt(subVx * subVx + subVy * subVy);
+      const maxStep = g.r;
+      let mvx = subVx, mvy = subVy;
+      if (subSpeed > maxStep) {
+        const scale = maxStep / subSpeed;
+        mvx *= scale;
+        mvy *= scale;
+      }
+
+      g.x += mvx;
+      g.y += mvy;
+
+      // Collisions
+      resolveBallWalls(g);
+      const hitBumper = resolveBallBumpers(g, true);
+      if (hitBumper) scoreBumperHit(hitBumper);
+      resolveBallFlippers(g);
+      resolveBallObstacles(g);
+      resolveBallSwitches(g);
+      resolveBallGhostSwitches(g);
+      resolveBallSlotMachine(g);
+
+      // Boundary clamps
+      if (g.x > 460 - g.r) { g.x = 460 - g.r; g.vx *= -0.5; }
+      if (g.x < 40 + g.r) { g.x = 40 + g.r; g.vx *= -0.5; }
+    }
+
+    // Friction
+    g.vx *= 0.999;
+
+    // Drain — lose the ball only when ALL balls (main + ghosts) are gone
+    if (g.y > H + 20) {
+      spawnParticles(g.x, H, '#6688ff', 6, 2);
+      state.ghostBalls.splice(i, 1);
+      if (state.mainBallDrained && state.ghostBalls.length === 0) {
+        loseBall();
+      }
+    }
   }
 }
 
@@ -864,11 +1177,14 @@ function drawWalls() {
 }
 
 function drawBumpers() {
+  const tinyMode = hasEffect('TINY_BUMPERS');
+  const sizeMult = tinyMode ? 0.6 : 1;
+
   state.bumpers.forEach(bumper => {
     if (bumper.flash > 0) bumper.flash--;
 
     const flashMult = bumper.flash > 0 ? 1.3 : 1;
-    const r = bumper.r * flashMult;
+    const r = bumper.r * flashMult * sizeMult;
 
     // Outer glow
     ctx.shadowColor = bumper.glow;
@@ -889,10 +1205,10 @@ function drawBumpers() {
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // Score text
+    // Score text (smaller when tiny)
     ctx.shadowBlur = 0;
     ctx.fillStyle = '#000';
-    ctx.font = 'bold 11px monospace';
+    ctx.font = tinyMode ? 'bold 8px monospace' : 'bold 11px monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(bumper.score, bumper.x, bumper.y);
@@ -941,19 +1257,63 @@ function drawSwitches() {
   });
 }
 
+function drawGhostSwitches() {
+  state.ghostSwitches.forEach(sw => {
+    if (sw.flash > 0) sw.flash--;
+
+    const on = sw.on;
+    const bounce = on ? Math.sin(Date.now() * 0.008) * 2 : 0;
+
+    // Outer glow when lit
+    ctx.shadowColor = on ? '#aaaaff' : 'transparent';
+    ctx.shadowBlur = on ? 20 + bounce * 3 : 0;
+
+    // Draw ghost emoji
+    ctx.font = `${sw.fontSize}px serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.globalAlpha = on ? 1 : 0.25;
+    ctx.fillText('👻', sw.x, sw.y + bounce);
+
+    // When not lit, dim tint overlay
+    if (!on) {
+      ctx.fillStyle = 'rgba(10, 10, 30, 0.5)';
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.shadowBlur = 0;
+  });
+}
+
 function drawFlippers() {
+  const magnetPull = hasEffect('MAGNET_PULL');
   state.flippers.forEach(flipper => {
     const cosA = Math.cos(flipper.angle);
     const sinA = Math.sin(flipper.angle);
     const tipX = flipper.pivot.x + cosA * flipper.length;
     const tipY = flipper.pivot.y + sinA * flipper.length;
 
+    // Colors: red when MAGNET_PULL is active, blue otherwise
+    const glowColor = magnetPull
+      ? (flipper.active ? '#ff6666' : '#cc3333')
+      : (flipper.active ? '#66ffff' : '#3388cc');
+    const bodyColor = magnetPull
+      ? (flipper.active ? '#ff8888' : '#bb4444')
+      : (flipper.active ? '#88ffff' : '#4499bb');
+    const highlightColor = magnetPull
+      ? (flipper.active ? '#ffbbbb' : '#ee6666')
+      : (flipper.active ? '#bbffff' : '#66bbee');
+    const pivotColor = magnetPull ? '#ffaaaa' : '#aaddff';
+
     // Glow
-    ctx.shadowColor = flipper.active ? '#66ffff' : '#3388cc';
+    ctx.shadowColor = glowColor;
     ctx.shadowBlur = flipper.active ? 20 : 8;
 
     // Flipper body
-    ctx.strokeStyle = flipper.active ? '#88ffff' : '#4499bb';
+    ctx.strokeStyle = bodyColor;
     ctx.lineWidth = 14;
     ctx.lineCap = 'round';
     ctx.beginPath();
@@ -962,7 +1322,7 @@ function drawFlippers() {
     ctx.stroke();
 
     // Inner highlight
-    ctx.strokeStyle = flipper.active ? '#bbffff' : '#66bbee';
+    ctx.strokeStyle = highlightColor;
     ctx.lineWidth = 6;
     ctx.beginPath();
     ctx.moveTo(flipper.pivot.x, flipper.pivot.y);
@@ -970,7 +1330,7 @@ function drawFlippers() {
     ctx.stroke();
 
     // Pivot circle
-    ctx.fillStyle = '#aaddff';
+    ctx.fillStyle = pivotColor;
     ctx.beginPath();
     ctx.arc(flipper.pivot.x, flipper.pivot.y, 5, 0, Math.PI * 2);
     ctx.fill();
@@ -1040,9 +1400,12 @@ function drawBall() {
     t.life -= 0.04;
     if (t.life > 0) {
       ctx.globalAlpha = t.life * 0.4;
+      const trailHue = (Date.now() * 0.5 - i * 8) % 360;
+      const trailC0 = hasEffect('RAINBOW') ? `hsl(${trailHue}, 100%, 75%)` : '#aaccff';
+      const trailC1 = hasEffect('RAINBOW') ? `hsl(${trailHue}, 80%, 40%)` : '#2244aa';
       const grad = ctx.createRadialGradient(t.x, t.y, 0, t.x, t.y, ball.r * t.life);
-      grad.addColorStop(0, '#aaccff');
-      grad.addColorStop(1, '#2244aa');
+      grad.addColorStop(0, trailC0);
+      grad.addColorStop(1, trailC1);
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(t.x, t.y, ball.r * t.life, 0, Math.PI * 2);
@@ -1050,28 +1413,98 @@ function drawBall() {
     }
   });
   state.trail = state.trail.filter(t => t.life > 0);
-  ctx.globalAlpha = 1;
+
+  // Determine ball colors based on active effects
+  const isRainbow = hasEffect('RAINBOW');
+  const isGhost = hasEffect('GHOST_BALL');
+
+  let glowColor = '#6699ff';
+  let highlightColor = '#ffffff';
+  let midColor = '#ccddff';
+  let darkColor = '#4466aa';
+  let outlineColor = 'rgba(150, 200, 255, 0.6)';
+
+  // Rainbow takes priority over ghost for colors
+  if (isRainbow) {
+    const hue = (Date.now() * 0.5) % 360;
+    glowColor = `hsl(${hue}, 100%, 60%)`;
+    highlightColor = `hsl(${hue}, 100%, 95%)`;
+    midColor = `hsl(${hue}, 80%, 80%)`;
+    darkColor = `hsl(${hue}, 70%, 40%)`;
+    outlineColor = `hsla(${hue}, 100%, 70%, 0.8)`;
+  }
+
+  // Ghost only overrides alpha, never rainbow colors
+  if (isGhost && !isRainbow) {
+    glowColor = '#aaaadd';
+    highlightColor = '#ddeeff';
+    midColor = '#99aacc';
+    darkColor = '#5566aa';
+    outlineColor = 'rgba(180, 180, 220, 0.4)';
+  }
+
+  ctx.globalAlpha = isGhost && !isRainbow ? 0.35 : 1;
 
   // Ball glow
-  ctx.shadowColor = '#6699ff';
+  ctx.shadowColor = glowColor;
   ctx.shadowBlur = 18;
 
   // Ball body
   const ballGrad = ctx.createRadialGradient(ball.x - 3, ball.y - 3, 1, ball.x, ball.y, ball.r);
-  ballGrad.addColorStop(0, '#ffffff');
-  ballGrad.addColorStop(0.4, '#ccddff');
-  ballGrad.addColorStop(1, '#4466aa');
+  ballGrad.addColorStop(0, highlightColor);
+  ballGrad.addColorStop(0.4, midColor);
+  ballGrad.addColorStop(1, darkColor);
   ctx.fillStyle = ballGrad;
   ctx.beginPath();
   ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
   ctx.fill();
 
   // Ball outline
-  ctx.strokeStyle = 'rgba(150, 200, 255, 0.6)';
+  ctx.strokeStyle = outlineColor;
   ctx.lineWidth = 1;
   ctx.stroke();
 
   ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+
+  // Draw ghost balls (multi-ball extras) — share same visual properties as main ball
+  state.ghostBalls.forEach((g, idx) => {
+    // Same rainbow / ghost logic as main ball
+    let gGlow = '#6699ff', gHighlight = '#ffffff', gMid = '#ccddff', gDark = '#4466aa', gOutline = 'rgba(150,200,255,0.6)';
+
+    if (isRainbow) {
+      const hue = (Date.now() * 0.5 + idx * 120) % 360;
+      gGlow = `hsl(${hue}, 100%, 60%)`;
+      gHighlight = `hsl(${hue}, 100%, 95%)`;
+      gMid = `hsl(${hue}, 80%, 80%)`;
+      gDark = `hsl(${hue}, 70%, 40%)`;
+      gOutline = `hsla(${hue}, 100%, 70%, 0.8)`;
+    } else if (isGhost) {
+      gGlow = '#aaaadd'; gHighlight = '#ddeeff'; gMid = '#99aacc';
+      gDark = '#5566aa'; gOutline = 'rgba(180,180,220,0.4)';
+    }
+
+    ctx.globalAlpha = (isGhost && !isRainbow) ? 0.35 : 1;
+
+    ctx.shadowColor = gGlow;
+    ctx.shadowBlur = 18;
+
+    const gGrad = ctx.createRadialGradient(g.x - 3, g.y - 3, 1, g.x, g.y, g.r);
+    gGrad.addColorStop(0, gHighlight);
+    gGrad.addColorStop(0.4, gMid);
+    gGrad.addColorStop(1, gDark);
+    ctx.fillStyle = gGrad;
+    ctx.beginPath();
+    ctx.arc(g.x, g.y, g.r, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = gOutline;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+  });
+  ctx.globalAlpha = 1;
 }
 
 function drawPlunger() {
@@ -1162,6 +1595,43 @@ function drawHUD() {
     ctx.globalAlpha = 1;
   }
 
+  // Active effects badges
+  state.activeEffects.forEach((eff, idx) => {
+    const badgeY = 110 + idx * 28;
+    const badgeW = 140;
+    const badgeH = 24;
+    const badgeX = (W - badgeW) / 2;
+    const progress = eff.maxTimer > 0 ? eff.timer / eff.maxTimer : 1;
+
+    // Badge background
+    ctx.globalAlpha = 0.7;
+    ctx.fillStyle = '#0d0d1a';
+    ctx.strokeStyle = eff.color;
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, badgeX, badgeY, badgeW, badgeH, 4);
+    ctx.fill();
+    ctx.stroke();
+
+    // Progress bar
+    ctx.fillStyle = eff.color;
+    ctx.globalAlpha = 0.4;
+    roundRect(ctx, badgeX + 2, badgeY + 2, (badgeW - 4) * progress, badgeH - 4, 2);
+    ctx.fill();
+
+    ctx.globalAlpha = 1;
+
+    // Emoji + label
+    ctx.shadowColor = eff.color;
+    ctx.shadowBlur = 6;
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 12px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${eff.emoji} ${eff.label}`, W / 2, badgeY + badgeH / 2);
+    ctx.shadowBlur = 0;
+  });
+  ctx.globalAlpha = 1;
+
   // Tilt warning
   if (state.flipperSpam > 3 && state.phase === 'playing') {
     const blink = Math.sin(Date.now() * 0.01) > 0;
@@ -1222,6 +1692,14 @@ function drawHUD() {
     ctx.font = '14px monospace';
     ctx.textAlign = 'center';
     ctx.fillText('Hold SPACE, then release to fire', 220, 500);
+  }
+
+  // Test mode indicator
+  if (TEST_MODE) {
+    ctx.fillStyle = 'rgba(255, 200, 50, 0.5)';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText('[TEST] 1-9: trigger effects', W - 8, H - 8);
   }
 
   // Tilt screen
@@ -1364,98 +1842,291 @@ function drawSliderBox() {
   ctx.restore();
 }
 
+// ── Active Effects System ──────────────────────────────────────
+
+// Effect definitions for two-of-a-kind pairs
+const PAIR_EFFECTS = {
+  '😄': { type: 'SCORE2X', label: 'SCORE 2x', emoji: '💰', duration: 720, points: 20000, color: '#ffdd44' },
+  '🤭': { type: 'GHOST_BALL', label: 'GHOST', emoji: '👻', duration: 900, points: 15000, color: '#aaaacc' },
+  '🤪': { type: 'HYPER_SPEED', label: 'HYPER!', emoji: '⚡', duration: 300, points: 20000, color: '#ffff44' },
+  '💩': { type: 'TINY_BUMPERS', label: 'TINY!', emoji: '🔬', duration: 720, points: 10000, color: '#44ddff' },
+};
+
+// Triple-only effects (beyond the anchor activation all triples get)
+const TRIPLE_EFFECTS = {
+  '😍': { type: 'MULTI_BALL', label: 'MULTI-BALL!', emoji: '🎱🎱🎱', duration: 0, points: 0, color: '#44ff44' },
+  '😄': { type: 'SCORE3X', label: 'SCORE 3x', emoji: '💰', duration: 720, points: 0, color: '#ffdd44' },
+  '🤭': { type: 'GHOST_BALL', label: 'GHOST', emoji: '👻', duration: 1800, points: 0, color: '#aaaacc' },
+  '🤪': { type: 'FLIPPER_SWAP', label: 'SWAP!', emoji: '🔄', duration: 360, points: 0, color: '#ff6644' },
+  '💩': { type: 'GRAVITY2X', label: '2x GRAV', emoji: '⬇️', duration: 360, points: 0, color: '#aa8833' },
+};
+
+// Special combo: 😄😍🤭 in any order → Rainbow
+const SPECIAL_COMBO = { emojis: ['😄', '😍', '🤭'], type: 'RAINBOW', label: 'RAINBOW', emoji: '🌈', duration: 1200, points: 50000, color: '#ff8844' };
+
+// Mixed pairs (3 combos, all +10,000)
+const MIXED_PAIR_EFFECTS = [
+  { a: '😄', b: '😍', type: 'TURBO_BOUNCE', label: 'TURBO BOUNCE', emoji: '💥', duration: 600, points: 10000, color: '#ff44aa' },
+  { a: '😍', b: '🤭', type: 'MAGNET_PULL', label: 'MAGNET', emoji: '🧲', duration: 480, points: 10000, color: '#cc44ff' },
+  { a: '😄', b: '🤭', type: 'BUMPER_PARTY', label: 'BUMPER PARTY!', emoji: '🎉', duration: 0, points: 10000, color: '#ff88ff' },
+];
+
+function hasEffect(type) {
+  return state.activeEffects.some(e => e.type === type);
+}
+
+function getScoreMult() {
+  if (hasEffect('SCORE3X')) return 3;
+  if (hasEffect('SCORE2X')) return 2;
+  return 1;
+}
+
+function spawnEffect(cfg) {
+  // Don't stack the same effect — reset timer if already active
+  const existing = state.activeEffects.find(e => e.type === cfg.type);
+  if (existing) {
+    existing.timer = cfg.duration;
+    existing.maxTimer = cfg.duration;
+    return;
+  }
+
+  state.activeEffects.push({
+    id: state.effectCounter++,
+    type: cfg.type,
+    timer: cfg.duration,
+    maxTimer: cfg.duration,
+    emoji: cfg.emoji,
+    label: cfg.label,
+    color: cfg.color,
+  });
+
+  // Instant effects: apply immediately and auto-expire
+  if (cfg.type === 'BUMPER_PARTY') {
+    const positions = state.bumpers.map(b => ({ x: b.x, y: b.y }));
+    // Fisher-Yates shuffle
+    for (let i = positions.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [positions[i], positions[j]] = [positions[j], positions[i]];
+    }
+    state.bumpers.forEach((b, idx) => {
+      b.x = positions[idx].x;
+      b.y = positions[idx].y;
+      b.flash = 20;
+      spawnParticles(b.x, b.y, '#ff88ff', 8, 3);
+    });
+    state.shakeTimer = 15;
+    state.shakeIntensity = 5;
+  }
+
+  if (cfg.type === 'MULTI_BALL') {
+    // Spawn 2 balls at the top of the playfield, angled outward
+    for (let i = 0; i < 2; i++) {
+      state.ghostBalls.push({
+        x: 180 + i * 120,  // spread across the top
+        y: 120,
+        vx: (i === 0 ? -2 : 2),
+        vy: 2,  // start with slight downward push
+        r: BALL_RADIUS,
+      });
+    }
+    spawnParticles(240, 120, '#44ff44', 25, 5);
+  }
+
+  // Show effect message
+  if (cfg.duration > 0) {
+    state.bgMessage = cfg.emoji + ' ' + cfg.label + ' ' + cfg.emoji;
+    state.bgMessageTimer = Math.min(cfg.duration, 120);
+  } else {
+    state.bgMessage = cfg.emoji + ' ' + cfg.label;
+    state.bgMessageTimer = 90;
+  }
+  spawnParticles(240, 300, cfg.color, 15, 4);
+}
+
+function updateActiveEffects() {
+  for (let i = state.activeEffects.length - 1; i >= 0; i--) {
+    const eff = state.activeEffects[i];
+    eff.timer--;
+    if (eff.timer <= 0) {
+      state.activeEffects.splice(i, 1);
+      // Subtle expiry particles
+      spawnParticles(240, 40, eff.color, 4, 2);
+    }
+  }
+}
+
 // ── Slot Machine ───────────────────────────────────────────────
+// Evaluate and apply slot result (shared by cycling and rolling paths)
+function evaluateSlotResult(slot) {
+  slot.rolling = false;
+  slot.cycling = false;
+  slot.awarded = true;
+
+  const c0 = slot.items[slot.columns[0].index];
+  const c1 = slot.items[slot.columns[1].index];
+  const c2 = slot.items[slot.columns[2].index];
+  const resultLine = c0 + '  ' + c1 + '  ' + c2;
+
+  // Priority: Triples > Special Combo > Pairs > Mixed > Consolation
+  let awarded = false;
+
+  // 1. Triples — all 3 match (100k + anchor + special effect)
+  if (c0 === c1 && c1 === c2) {
+    state.score += 100000;
+    if (state.anchor) state.anchor.active = true;
+    let extraText = '🔵';
+    const tripleCfg = TRIPLE_EFFECTS[c0];
+    if (tripleCfg) {
+      spawnEffect(tripleCfg);
+      extraText += ' ' + tripleCfg.emoji;
+    }
+    slot.resultText = `${resultLine}  100,000 + ${extraText}`;
+    state.bgMessage = '🎰 JACKPOT ' + slot.resultText + ' 🎰';
+    state.bgMessageTimer = 180;
+    spawnParticles(240, slot.y + slot.h / 2, '#ffdd44', 30, 6);
+    awarded = true;
+  }
+
+  // 2. Special combo: 😄😍🤭 (all three present, any order) → Rainbow 20s
+  if (!awarded) {
+    const emojis = [c0, c1, c2];
+    const hasCombo = SPECIAL_COMBO.emojis.every(e => emojis.includes(e));
+    if (hasCombo) {
+      state.score += SPECIAL_COMBO.points;
+      spawnEffect(SPECIAL_COMBO);
+      slot.resultText = `${resultLine}  🌈 +${SPECIAL_COMBO.points.toLocaleString()}`;
+      state.bgMessage = '🎰 ' + slot.resultText + ' 🎰';
+      state.bgMessageTimer = 150;
+      spawnParticles(240, slot.y + slot.h / 2, SPECIAL_COMBO.color, 20, 5);
+      awarded = true;
+    }
+  }
+
+  // 3. Two-of-a-kind pairs (any two columns match)
+  if (!awarded) {
+    let matchedEmoji = null;
+    if (c0 === c1) matchedEmoji = c0;
+    else if (c1 === c2) matchedEmoji = c1;
+    else if (c0 === c2) matchedEmoji = c0;
+    if (matchedEmoji) {
+      const pairCfg = PAIR_EFFECTS[matchedEmoji];
+      if (pairCfg) {
+        state.score += pairCfg.points;
+        spawnEffect(pairCfg);
+        slot.resultText = `${resultLine}  ${pairCfg.emoji} +${pairCfg.points.toLocaleString()}`;
+        state.bgMessage = '🎰 ' + slot.resultText + ' 🎰';
+        state.bgMessageTimer = 150;
+        spawnParticles(240, slot.y + slot.h / 2, pairCfg.color, 15, 4);
+        awarded = true;
+      }
+    }
+  }
+
+  // 4. Mixed pairs (specific two-different-emoji combos)
+  if (!awarded) {
+    const emojis = [c0, c1, c2];
+    for (const mp of MIXED_PAIR_EFFECTS) {
+      if (emojis.includes(mp.a) && emojis.includes(mp.b)) {
+        state.score += mp.points;
+        spawnEffect(mp);
+        slot.resultText = `${resultLine}  ${mp.emoji} +${mp.points.toLocaleString()}`;
+        state.bgMessage = '🎰 ' + slot.resultText + ' 🎰';
+        state.bgMessageTimer = 150;
+        spawnParticles(240, slot.y + slot.h / 2, mp.color, 15, 4);
+        awarded = true;
+        break;
+      }
+    }
+  }
+
+  // 5. Consolation — no match at all
+  if (!awarded) {
+    state.score += 5000;
+    slot.resultText = `${resultLine}  NICE! +5,000`;
+    state.bgMessage = slot.resultText;
+    state.bgMessageTimer = 60;
+    state.flashText = '5,000';
+    state.flashTimer = 30;
+  }
+}
+
 function updateSlotMachine() {
   if (!state.slotMachine) return;
   const slot = state.slotMachine;
 
-  if (!slot.rolling) return;
+  if (!slot.rolling && !slot.cycling) return;
 
   slot.startFrame++;
 
   const numItems = slot.items.length;
-  const stopDuration = 60; // frames to decelerate (~1 second)
-  const safetyTimeout = 360; // 6 seconds max rolling
+  const stopDuration = 60;
+  const safetyTimeout = 360;
 
-  // Update each rolling column's index
-  const spinInterval = 4; // advance every 4 frames (~15 spins/sec)
-  slot.columns.forEach((col, ci) => {
-    if (!col.isStopping) {
-      if (slot.startFrame % spinInterval === 0) {
-        col.index = (col.index + 1) % numItems;
-      }
+  // ── CYCLING MODE — full random re-spin (triggered by mid-spin triple) ──
+  if (slot.cycling && !slot.awarded) {
+    // All columns spin fast and independently
+    if (slot.startFrame % 2 === 0) { // every 2 frames = very fast
+      slot.columns.forEach(col => {
+        col.index = Math.floor(Math.random() * numItems);
+      });
     }
-  });
 
-  // Process stopping columns
-  let allStopped = true;
-  slot.columns.forEach((col, ci) => {
-    if (col.isStopping) {
-      const elapsed = slot.startFrame - col.stopStartFrame;
-      if (elapsed < stopDuration) {
-        // Decelerating — interval increases over time (scaled to spinInterval)
-        const interval = spinInterval * (Math.floor(elapsed / 15) + 1);
-        if (elapsed % interval === 0) {
-          col.index = (col.index + 1) % numItems;
-        }
-        allStopped = false;
-      } else if (!col.ballPassed) {
-        // Still in zone but time's up — stop anyway
-        allStopped = false;
-      }
-      // else: ball passed and time elapsed → stopped
-    } else {
-      allStopped = false;
+    // Occasional flash
+    if (slot.startFrame % 8 === 0) {
+      spawnParticles(240, slot.y + slot.h / 2, '#ffdd44', 3, 2);
     }
-  });
 
-  // Safety timeout — force all columns to stop after 6 seconds
-  if (slot.startFrame >= safetyTimeout) {
-    slot.columns.forEach(col => {
-      col.isStopping = false;
-      col.ballPassed = true;
-    });
-    allStopped = true;
+    // Ball passed below → lock and award
+    if (slot.ballPassed) {
+      spawnParticles(240, slot.y + slot.h / 2, '#ffffff', 25, 5);
+      state.shakeTimer = 10;
+      state.shakeIntensity = 5;
+      evaluateSlotResult(slot);
+    }
+
+    // Safety: if ball never passed, time out after 8s
+    if (slot.startFrame >= safetyTimeout + 240) {
+      evaluateSlotResult(slot);
+    }
+    return; // skip rolling logic
   }
 
-  // Check awards when all columns have stopped
-  if (allStopped && !slot.awarded) {
-    slot.rolling = false;
-    slot.awarded = true;
-
-    const c0 = slot.items[slot.columns[0].index];
-    const c1 = slot.items[slot.columns[1].index];
-    const c2 = slot.items[slot.columns[2].index];
-
-    // Check for triple matches — only show message on award
-    if (c0 === c1 && c1 === c2) {
-      switch (c0) {
-        case '😄':
-          state.score += 100000;
-          if (state.anchor) state.anchor.active = true;
-          slot.resultText = '😄😄😄  100,000 + 🔵';
-          break;
-        case '😍':
-          state.score += 100000;
-          slot.resultText = '😍😍😍  100,000';
-          break;
-        case '🤪':
-          if (state.anchor) state.anchor.active = true;
-          slot.resultText = '🤪🤪🤪  🔵';
-          break;
-        case '🤭':
-          state.score += 50000;
-          slot.resultText = '🤭🤭🤭  50,000';
-          break;
-        case '💩':
-          if (state.anchor) state.anchor.active = false;
-          slot.resultText = '💩💩💩  ⚫️';
-          break;
+  // ── NORMAL ROLLING MODE ──
+  if (slot.rolling && !slot.awarded) {
+    const spinInterval = 4;
+    slot.columns.forEach((col, ci) => {
+      if (!col.isStopping) {
+        if (slot.startFrame % spinInterval === 0) {
+          col.index = (col.index + 1) % numItems;
+        }
       }
-      // Show result message only on award
-      state.bgMessage = '🎰 ' + slot.resultText + ' 🎰';
-      state.bgMessageTimer = 180;
-      spawnParticles(240, slot.y + slot.h / 2, '#ffdd44', 20, 4);
+    });
+
+    let allStopped = true;
+    slot.columns.forEach((col, ci) => {
+      if (col.isStopping) {
+        const elapsed = slot.startFrame - col.stopStartFrame;
+        if (elapsed < stopDuration) {
+          const interval = spinInterval * (Math.floor(elapsed / 15) + 1);
+          if (elapsed % interval === 0) {
+            col.index = (col.index + 1) % numItems;
+          }
+          allStopped = false;
+        } else if (!col.ballPassed) {
+          allStopped = false;
+        }
+      } else {
+        allStopped = false;
+      }
+    });
+
+    if (slot.startFrame >= safetyTimeout) {
+      slot.columns.forEach(col => { col.isStopping = false; col.ballPassed = true; });
+      allStopped = true;
+    }
+
+    if (allStopped) {
+      evaluateSlotResult(slot);
     }
   }
 }
@@ -1469,10 +2140,21 @@ function drawSlotMachine() {
   const centerY = slot.y + slot.h / 2;
   const boxSize = 50; // square box size
 
-  // Outer frame with glow
+  // Visual state: cycling/respin > rolling > idle
   const isRolling = slot.rolling;
-  ctx.shadowColor = isRolling ? '#ffdd44' : '#444466';
-  ctx.shadowBlur = isRolling ? 15 + Math.sin(slot.startFrame * 0.15) * 8 : 5;
+  const isRespin = slot.cycling;
+  const isActive = isRolling || isRespin;
+
+  // Outer frame with glow
+  if (isRespin) {
+    // Wild flashing colors during re-spin
+    const hue = (slot.startFrame * 10) % 360;
+    ctx.shadowColor = `hsl(${hue}, 100%, 70%)`;
+    ctx.shadowBlur = 20 + Math.sin(slot.startFrame * 0.4) * 10;
+  } else {
+    ctx.shadowColor = isRolling ? '#ffdd44' : '#444466';
+    ctx.shadowBlur = isRolling ? 15 + Math.sin(slot.startFrame * 0.15) * 8 : 5;
+  }
 
   // Draw individual square boxes for each column
   slot.colX.forEach((cx, ci) => {
@@ -1480,7 +2162,12 @@ function drawSlotMachine() {
     const by = centerY - boxSize / 2;
 
     ctx.fillStyle = '#0d0d1a';
-    ctx.strokeStyle = isRolling ? '#ffcc33' : '#555577';
+    if (isRespin) {
+      const hue = (slot.startFrame * 12 + ci * 60) % 360;
+      ctx.strokeStyle = `hsl(${hue}, 100%, 75%)`;
+    } else {
+      ctx.strokeStyle = isRolling ? '#ffcc33' : '#555577';
+    }
     ctx.lineWidth = 2;
     roundRect(ctx, bx, by, boxSize, boxSize, 4);
     ctx.fill();
@@ -1489,23 +2176,31 @@ function drawSlotMachine() {
 
   ctx.shadowBlur = 0;
 
-  // Draw emoji in each box
-  ctx.font = '28px serif';
+  // Draw emoji in each box (bigger during re-spin)
+  ctx.font = isRespin ? '34px serif' : '28px serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   slot.columns.forEach((col, ci) => {
     const cx = slot.colX[ci];
     const emoji = slot.items[col.index];
-    ctx.fillText(emoji, cx, centerY + 1);
+    ctx.fillText(emoji, cx, centerY + (isRespin ? 2 : 1));
   });
 
-  // "SLOT" label at bottom
+  // Label at bottom
   const bottom = slot.y + slot.h;
   const centerX = slot.x + slot.w / 2;
-  ctx.fillStyle = isRolling ? '#ffcc33' : '#666688';
-  ctx.font = 'bold 8px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('SLOT', centerX, bottom + 8);
+  if (isRespin) {
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = '#fff';
+    ctx.shadowBlur = 8;
+    ctx.font = 'bold 10px monospace';
+    ctx.fillText('🎰 RESPIN! 🎰', centerX, bottom + 8);
+  } else {
+    ctx.fillStyle = isRolling ? '#ffcc33' : '#666688';
+    ctx.font = 'bold 8px monospace';
+    ctx.fillText('SLOT', centerX, bottom + 8);
+  }
+  ctx.shadowBlur = 0;
 
   ctx.restore();
 }
@@ -1531,7 +2226,9 @@ function update() {
   updateFlippers();
   updateSliderBox();
   updateSlotMachine();
+  updateActiveEffects();
   updateBall();
+  updateGhostBalls();
   updateParticles();
 
   // Decay flipper spam (0.5 per second → resets after ~30s of no flipper activity)
@@ -1567,6 +2264,7 @@ function draw() {
   drawWalls();
   drawBumpers();
   drawSwitches();
+  drawGhostSwitches();
   drawFlippers();
   drawAnchor();
   drawSliderBox();
