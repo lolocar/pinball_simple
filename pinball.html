@@ -514,17 +514,17 @@ function updateBall() {
 
     // Wall collisions
     state.walls.forEach(wall => {
-      // One-way: only block if ball is moving toward the wall's blocking direction
+      // One-way: ball can pass from playfield → plunger lane but not back
       if (wall.oneWay && !wall.isArc) {
         const wallDx = wall.x2 - wall.x1, wallDy = wall.y2 - wall.y1;
-        // Normal pointing toward plunger lane (right side)
+        // Normal pointing toward the playfield (left side)
         let nOneWay = -wallDy, nOneWayY = wallDx;
         const wLen = Math.sqrt(nOneWay * nOneWay + nOneWayY * nOneWayY);
         nOneWay /= wLen; nOneWayY /= wLen;
-        // Allow pass if ball is moving in the direction of (or opposite to) the normal
-        // Block only if ball is moving toward the wall surface
+        // dot < 0 → ball velocity has component opposite the normal (toward plunger lane),
+        // which is the allowed direction, so skip collision
         const dotVNW = ball.vx * nOneWay + ball.vy * nOneWayY;
-        if (dotVNW < 0) return; // moving in allowed direction, skip collision
+        if (dotVNW < 0) return; // ball heading toward plunger lane — let it pass
       }
       let hit = null;
       if (wall.isArc) {
@@ -729,8 +729,9 @@ function updateBall() {
     if (bumper.cooldown > 0) bumper.cooldown--;
   });
 
-  // Award extra ball — threshold doubles each time (100k → 200k → 400k → 800k → ...)
-  // so it stays visible for 3 seconds and isn't overwritten by score flashes.
+  // Award extra ball — gap equals last threshold (first gap is 100k constant),
+  // so thresholds are: 100k → 200k → 400k → 800k → ...
+  // Message stays visible for 3 seconds and isn't overwritten by score flashes.
   const currentGap = state.lastBallAwardScore === 0 ? 100000 : state.lastBallAwardScore;
   const nextBallThreshold = state.lastBallAwardScore + currentGap;
   if (state.score >= nextBallThreshold) {
@@ -757,12 +758,13 @@ function updateBall() {
 // ── Ghost Ball (Multi-Ball) ────────────────────────────────────
 function resolveBallWalls(b) {
   state.walls.forEach(wall => {
+    // One-way: ball can pass playfield → plunger lane but not back
     if (wall.oneWay && !wall.isArc) {
       const wallDx = wall.x2 - wall.x1, wallDy = wall.y2 - wall.y1;
-      let nOneWay = -wallDy, nOneWayY = wallDx;
+      let nOneWay = -wallDy, nOneWayY = wallDx; // normal points toward playfield
       const wLen = Math.sqrt(nOneWay * nOneWay + nOneWayY * nOneWayY);
       nOneWay /= wLen; nOneWayY /= wLen;
-      if (b.vx * nOneWay + b.vy * nOneWayY < 0) return;
+      if (b.vx * nOneWay + b.vy * nOneWayY < 0) return; // toward plunger — let it pass
     }
     let hit = null;
     if (wall.isArc) {
@@ -798,7 +800,8 @@ function resolveBallBumpers(b, isGhost) {
       hitBumper = bumper;
     }
   });
-  // Ghost balls also score — but only once per substep
+  // Don't score when called from updateGhostBalls (they score via the
+  // separate scoreBumperHit() call in that function); always score the main ball.
   if (hitBumper && !isGhost) {
     scoreBumperHit(hitBumper);
   }
