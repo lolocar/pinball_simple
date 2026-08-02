@@ -858,11 +858,20 @@ function resolveBallObstacles(b) {
     const dist = Math.sqrt(dx * dx + dy * dy);
     if (dist < b.r + anc.r) {
       const nx = dx / (dist || 1), ny = dy / (dist || 1);
-      const dot = b.vx * nx + b.vy * ny;
-      b.vx -= 2 * dot * nx * 0.7;
-      b.vy -= 2 * dot * ny * 0.7;
       b.x = anc.x + nx * (b.r + anc.r);
       b.y = anc.y + ny * (b.r + anc.r);
+      if (anc.timer > 0) {
+        const bounceForce = 6;
+        b.vx = nx * bounceForce;
+        b.vy = ny * bounceForce;
+        spawnParticles(anc.x, anc.y, '#ffaa33', 5, 2);
+      } else {
+        const dot = b.vx * nx + b.vy * ny;
+        b.vx -= 2 * dot * nx * 0.9;
+        b.vy -= 2 * dot * ny * 0.9;
+        anc.timer = 180;
+        spawnParticles(anc.x, anc.y, '#ffaa33', 10, 3);
+      }
     }
   }
 }
