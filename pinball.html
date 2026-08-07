@@ -31,11 +31,11 @@ const BALL_RADIUS = 13;
 const GRAVITY = 0.25;
 const MAX_BALLS = 3;
 const MAX_FLIPPER_SPAM = 30; // activations before tilt
-const FLIPPER_SPAM_DECAY = 0.5; // per-second decay
+const FLIPPER_SPAM_DECAY = 2; // per-second decay
 const FLIPPER_FORCE = 0.18;
 
 // Set to true to enable test keys (1-9 during gameplay to trigger effects)
-const TEST_MODE = true ;
+const TEST_MODE = false;
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
@@ -124,7 +124,7 @@ function circleArcHit(cx, cy, cr, arcCx, arcCy, arcR, startAngle, endAngle, anti
 let state = {
   score: 0,
   balls: MAX_BALLS,
-  phase: 'aiming', // aiming, firing, playing, tilt, gameover
+  phase: 'aiming', // aiming, firing, playing, gameover
   ball: null,
   lastBallAwardScore: 0, // tracks the score threshold last awarded for extra balls
   flippers: [null, null],
@@ -137,6 +137,7 @@ let state = {
   plungerPower: 0,
   plungerFiring: false,
   flipperSpam: 0,
+  tiltLocked: false,
   lastFlipperHitTime: 0,
   particles: [],
   trail: [],
@@ -293,6 +294,7 @@ function initGame() {
   state.balls = MAX_BALLS;
   state.phase = 'aiming';
   state.flipperSpam = 0;
+  state.tiltLocked = false;
   state.comboCount = 0;
   state.comboTimer = 0;
   state.particles = [];
@@ -387,6 +389,22 @@ function resetBall() {
   state.ghostBalls = []; // clear any leftover multi-ball ghosts
   state.mainBallDrained = false;
 
+  // Reset all timers/countdowns for the new ball
+  state.flipperSpam = 0;
+  state.tiltLocked = false;
+  state.comboCount = 0;
+  state.comboTimer = 0;
+  state.shakeTimer = 0;
+  state.shakeIntensity = 0;
+  state.flashText = null;
+  state.flashTimer = 0;
+  state.bgMessage = null;
+  state.bgMessageTimer = 0;
+  state.switchMsgPhase = -1;
+  state.particles = [];
+  state.trail = [];
+  state.activeEffects = [];
+
   // Reset bumper cooldowns
   state.bumpers.forEach(bumper => { bumper.cooldown = 0; });
 
@@ -414,23 +432,35 @@ function handleInput(code, pressed, isRepeat) {
     initGame();
     return;
   }
-  if (state.phase === 'tilt' && pressed && code === 'KeyR') {
-    initGame();
-    return;
-  }
 
   // Flipper input (FLIPPER_SWAP reverses controls!)
-  if (state.phase === 'playing') {
+  if (state.phase === 'playing' && !state.tiltLocked) {
     const swapped = hasEffect('FLIPPER_SWAP');
     if (code === 'ArrowLeft' || code === 'KeyA') {
       const target = swapped ? state.flippers[1] : state.flippers[0];
       target.active = pressed;
-      if (pressed && !isRepeat) rotateSwitches(swapped ? -1 : 1);
+      if (pressed) {
+        // Tilt: accumulate on flipper activation frequency (400ms cooldown per flipper)
+        const now = Date.now();
+        if (now - target.lastHitTime > 200) {
+          state.flipperSpam += 2;
+          target.lastHitTime = now;
+        }
+        if (!isRepeat) rotateSwitches(swapped ? -1 : 1);
+      }
     }
     if (code === 'ArrowRight' || code === 'KeyD') {
       const target = swapped ? state.flippers[0] : state.flippers[1];
       target.active = pressed;
-      if (pressed && !isRepeat) rotateSwitches(swapped ? 1 : -1);
+      if (pressed) {
+        // Tilt: accumulate on flipper activation frequency (400ms cooldown per flipper)
+        const now = Date.now();
+        if (now - target.lastHitTime > 200) {
+          state.flipperSpam += 2;
+          target.lastHitTime = now;
+        }
+        if (!isRepeat) rotateSwitches(swapped ? 1 : -1);
+      }
     }
   }
 
@@ -581,13 +611,6 @@ function updateBall() {
 
           ball.vx += side * FLIPPER_FORCE * 100 * distFactor * horizScale;
           ball.vy += -FLIPPER_FORCE * 150 * distFactor * vertScale;
-
-        // Tilt detection
-        const now = Date.now();
-        if (now - flipper.lastHitTime > 400) {
-          state.flipperSpam += 1;
-          flipper.lastHitTime = now;
-        }
       }
     }
     });
@@ -712,9 +735,9 @@ function updateBall() {
   state.trail.push({ x: ball.x, y: ball.y, life: 1 });
   if (state.trail.length > 25) state.trail.shift();
 
-  // Check tilt
+  // Check tilt — lock flippers and let ball drain naturally
   if (state.flipperSpam >= MAX_FLIPPER_SPAM) {
-    state.phase = 'tilt';
+    state.tiltLocked = true;
     state.flipperSpam = MAX_FLIPPER_SPAM;
   }
 
@@ -1139,7 +1162,13 @@ function updateGhostBalls() {
 
 function updateFlippers() {
   state.flippers.forEach(flipper => {
-    flipper.targetAngle = flipper.active ? flipper.activeAngle : flipper.restAngle;
+    if (state.tiltLocked) {
+      // Force flippers to rest position during tilt
+      flipper.targetAngle = flipper.restAngle;
+      flipper.active = false;
+    } else {
+      flipper.targetAngle = flipper.active ? flipper.activeAngle : flipper.restAngle;
+    }
     const lerpSpeed = 0.35;
     flipper.angle += (flipper.targetAngle - flipper.angle) * lerpSpeed;
   });
@@ -1684,18 +1713,61 @@ function drawHUD() {
   });
   ctx.globalAlpha = 1;
 
-  // Tilt warning
-  if (state.flipperSpam > 3 && state.phase === 'playing') {
-    const blink = Math.sin(Date.now() * 0.01) > 0;
-    if (blink) {
-      ctx.fillStyle = '#ff4444';
-      ctx.font = 'bold 16px monospace';
-      ctx.textAlign = 'center';
-      ctx.shadowColor = '#ff0000';
-      ctx.shadowBlur = 12;
-      ctx.fillText('⚠ TILT WARNING ⚠', 240, 560);
+  // Tilt gauge — prominent box below the drain area
+  if (state.phase === 'playing') {
+    const gaugeW = 220;
+    const gaugeH = 24;
+    const gaugeX = (W - gaugeW) / 2;
+    const gaugeY = 740;
+    const ratio = Math.min(state.flipperSpam / MAX_FLIPPER_SPAM, 1);
+
+    // Interpolate fill color: green → yellow → red (high luminance)
+    const fillR = Math.min(255, Math.round(100 + ratio * 155));
+    const fillG = Math.round(180 * (1 - ratio) + 255 * ratio * (1 - ratio));
+    const fillColor = `rgb(${fillR},${Math.round(fillG)},60)`;
+
+    // Outer box background — bright, noticeable
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = '#0a0a1a';
+    roundRect(ctx, gaugeX, gaugeY, gaugeW, gaugeH, 8);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Inner track
+    ctx.fillStyle = '#222240';
+    roundRect(ctx, gaugeX + 60, gaugeY + 4, gaugeW - 120, gaugeH - 8, 4);
+    ctx.fill();
+
+    // Filled portion
+    if (ratio > 0) {
+      const fillW = (gaugeW - 124) * ratio;
+      ctx.fillStyle = fillColor;
+      ctx.shadowColor = fillColor;
+      ctx.shadowBlur = 8 + (ratio > 0.7 ? 8 + Math.sin(Date.now() * 0.012) * 6 : 0);
+      roundRect(ctx, gaugeX + 62, gaugeY + 6, Math.max(2, fillW), gaugeH - 12, 3);
+      ctx.fill();
       ctx.shadowBlur = 0;
     }
+
+    // Border — brightens with danger
+    const borderBright = Math.round(80 + ratio * 175);
+    ctx.strokeStyle = `rgb(${borderBright},${Math.round(80 + (1 - ratio) * 80)},${Math.round(80 + (1 - ratio) * 80)})`;
+    ctx.lineWidth = ratio > 0.7 ? 2 : 1.5;
+    roundRect(ctx, gaugeX, gaugeY, gaugeW, gaugeH, 8);
+    ctx.stroke();
+
+    // "TILT" label (always visible)
+    ctx.fillStyle = ratio > 0.85
+      ? `rgb(255,${Math.round(180 + Math.sin(Date.now() * 0.012) * 75)},${Math.round(180 + Math.sin(Date.now() * 0.012) * 75)})`
+      : '#cc9966';
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = ratio > 0.85 ? '#ff4400' : '#aa6633';
+    ctx.shadowBlur = ratio > 0.7 ? 8 : 4;
+    ctx.fillText('TILT', gaugeX + 8, gaugeY + gaugeH / 2);
+    ctx.shadowBlur = 0;
+    ctx.textBaseline = 'alphabetic';
   }
 
   // Persistent background message (e.g. EXTRA BALL — stays for 3 seconds)
@@ -1754,28 +1826,18 @@ function drawHUD() {
     ctx.fillText('[TEST] 0-9: trigger effects', W - 8, H - 8);
   }
 
-  // Tilt screen
-  if (state.phase === 'tilt') {
-    ctx.fillStyle = 'rgba(255, 0, 0, 0.15)';
+  // Tilt locked overlay
+  if (state.tiltLocked) {
+    ctx.fillStyle = 'rgba(255, 50, 0, 0.08)';
     ctx.fillRect(0, 0, W, H);
-
-    ctx.fillStyle = '#ff3333';
-    ctx.font = 'bold 52px monospace';
+    ctx.fillStyle = '#ff6644';
+    ctx.font = 'bold 28px monospace';
     ctx.textAlign = 'center';
-    ctx.shadowColor = '#ff0000';
-    ctx.shadowBlur = 30;
-    ctx.fillText('TILT!', W / 2, H / 2 - 20);
+    ctx.shadowColor = '#ff4400';
+    ctx.shadowBlur = 15;
+    ctx.fillText('TILT', W / 2, H / 2 - 20);
     ctx.shadowBlur = 0;
-
-    ctx.fillStyle = '#ffaaaa';
-    ctx.font = '18px monospace';
-    ctx.fillText('Too many rapid flipper hits!', W / 2, H / 2 + 25);
-
-    ctx.fillStyle = '#888';
-    ctx.font = '14px monospace';
-    ctx.fillText('Press R to restart', W / 2, H / 2 + 60);
   }
-
   // Game Over screen
   if (state.phase === 'gameover') {
     ctx.fillStyle = 'rgba(0, 0, 30, 0.8)';
@@ -2336,8 +2398,9 @@ function update() {
   updateGhostBalls();
   updateParticles();
 
-  // Decay flipper spam (0.5 per second → resets after ~30s of no flipper activity)
-  if (state.flipperSpam > 0 && state.phase === 'playing') {
+  // Decay flipper spam (2 per second → resets after ~15s of no flipper activity)
+  // Stops decaying when tilt-locked so gauge stays full until ball drains
+  if (state.flipperSpam > 0 && state.phase === 'playing' && !state.tiltLocked) {
     state.flipperSpam = Math.max(0, state.flipperSpam - FLIPPER_SPAM_DECAY / 60);
   }
 
