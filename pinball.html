@@ -153,6 +153,7 @@ let state = {
   sliderBox: null, // moving string box
   anchor: null, // barrier between flippers
   activeEffects: [], // { id, type, timer, maxTimer, emoji, label }
+  cannon: null, // rotating cannon at top — locks ball and shoots after countdown
   ghostBalls: [], // [{ x, y, vx, vy, r, hue }] — multi-ball extras
   mainBallDrained: false, // tracks when main ball falls during multi-ball
   effectCounter: 0, // auto-increment for effect IDs
@@ -340,6 +341,24 @@ function initGame() {
     active: false,  // turned on each launch
     timer: 0,       // countdown frames before deactivating
   };
+  // Cannon — rotates at top-right corner, locks ball on contact, shoots after 3s countdown
+  state.cannon = {
+    x: 390,
+    y: 180,
+    angle: Math.PI / 4,   // start at 45°
+    rotateSpeed: 0.015,
+    minAngle: Math.PI / 4,      // 45°
+    maxAngle: Math.PI * 1.25,   // 225°
+    dir: 1,                     // 1 = clockwise, -1 = counter-clockwise
+    barrelLength: 45,
+    barrelThickness: 10,
+    baseRadius: 18,
+    mode: 'idle',     // idle | locked
+    lockedBall: null, // 'main' or 'ghost'
+    lockedGhostIdx: -1,
+    countdown: 0,     // frames remaining (180 = 3s)
+    launchGrace: 0,   // frames of collision immunity after launch
+  };
   // Slot machine — 3 columns below the cloud, ball passes through freely
   state.slotMachine = {
     x: 160,
@@ -412,6 +431,14 @@ function resetBall() {
   if (state.anchor) {
     state.anchor.active = true;
     state.anchor.timer = 0;
+  }
+  // Reset cannon lock state for new ball
+  if (state.cannon) {
+    state.cannon.mode = 'idle';
+    state.cannon.lockedBall = null;
+    state.cannon.lockedGhostIdx = -1;
+    state.cannon.countdown = 0;
+    state.cannon.launchGrace = 0;
   }
 }
 
@@ -690,6 +717,26 @@ function updateBall() {
       }
     }
 
+    // Cannon collision — main ball
+    if (state.cannon && state.cannon.mode === 'idle' && state.cannon.launchGrace <= 0) {
+      const cn = state.cannon;
+      const tipX = cn.x + Math.cos(cn.angle) * cn.barrelLength;
+      const tipY = cn.y + Math.sin(cn.angle) * cn.barrelLength;
+      const cd = circleLineHit(ball.x, ball.y, ball.r, cn.x, cn.y, tipX, tipY);
+      if (cd) {
+        cn.mode = 'locked';
+        cn.lockedBall = 'main';
+        cn.lockedGhostIdx = -1;
+        cn.countdown = 180;
+        const outNx = cd.nx, outNy = cd.ny;
+        ball.x += outNx * (ball.r - cd.dist + 2);
+        ball.y += outNy * (ball.r - cd.dist + 2);
+        ball.vx = 0;
+        ball.vy = 0;
+        spawnParticles(cn.x, cn.y, '#ff6644', 15, 4);
+      }
+    }
+
     // Boundary clamps
     if (ball.x > 460 - ball.r) {
       ball.x = 460 - ball.r;
@@ -895,6 +942,25 @@ function resolveBallObstacles(b) {
         anc.timer = 180;
         spawnParticles(anc.x, anc.y, '#ffaa33', 10, 3);
       }
+    }
+  }
+  // Cannon collision — ghost balls
+  if (state.cannon && state.cannon.mode === 'idle' && state.cannon.launchGrace <= 0) {
+    const cn = state.cannon;
+    const tipX = cn.x + Math.cos(cn.angle) * cn.barrelLength;
+    const tipY = cn.y + Math.sin(cn.angle) * cn.barrelLength;
+    const cd = circleLineHit(b.x, b.y, b.r, cn.x, cn.y, tipX, tipY);
+    if (cd) {
+      cn.mode = 'locked';
+      cn.lockedBall = 'ghost';
+      cn.lockedGhostIdx = state.ghostBalls.indexOf(b);
+      cn.countdown = 180;
+      const outNx = cd.nx, outNy = cd.ny;
+      b.x += outNx * (b.r - cd.dist + 2);
+      b.y += outNy * (b.r - cd.dist + 2);
+      b.vx = 0;
+      b.vy = 0;
+      spawnParticles(cn.x, cn.y, '#ff6644', 15, 4);
     }
   }
 }
@@ -2372,6 +2438,199 @@ function drawSlotMachine() {
   ctx.restore();
 }
 
+// ── Cannon ──────────────────────────────────────────────────────
+function updateCannon() {
+  if (!state.cannon) return;
+  const cn = state.cannon;
+
+  // Decay launch grace period
+  if (cn.launchGrace > 0) cn.launchGrace--;
+
+  // Calculate barrel tip position
+  const tipX = cn.x + Math.cos(cn.angle) * cn.barrelLength;
+  const tipY = cn.y + Math.sin(cn.angle) * cn.barrelLength;
+
+  if (cn.mode === 'locked') {
+    // Position the locked ball at barrel tip
+    if (cn.lockedBall === 'main' && state.ball) {
+      state.ball.x = cn.x;
+      state.ball.y = cn.y;
+      state.ball.vx = 0;
+      state.ball.vy = 0;
+    } else if (cn.lockedBall === 'ghost' && cn.lockedGhostIdx >= 0 && state.ghostBalls[cn.lockedGhostIdx]) {
+      const g = state.ghostBalls[cn.lockedGhostIdx];
+      g.x = cn.x;
+      g.y = cn.y;
+      g.vx = 0;
+      g.vy = 0;
+    }
+
+    cn.countdown--;
+    if (cn.countdown <= 0) {
+      // Launch!
+      const launchSpeed = 19;
+      const dirX = Math.cos(cn.angle);
+      const dirY = Math.sin(cn.angle);
+
+      if (cn.lockedBall === 'main' && state.ball) {
+        state.ball.x = cn.x + dirX * (state.ball.r + 4);
+        state.ball.y = cn.y + dirY * (state.ball.r + 4);
+        state.ball.vx = dirX * launchSpeed;
+        state.ball.vy = dirY * launchSpeed;
+        spawnParticles(cn.x, cn.y, '#ff8844', 25, 5);
+      } else if (cn.lockedBall === 'ghost' && cn.lockedGhostIdx >= 0 && state.ghostBalls[cn.lockedGhostIdx]) {
+        const g = state.ghostBalls[cn.lockedGhostIdx];
+        g.x = cn.x + dirX * (g.r + 4);
+        g.y = cn.y + dirY * (g.r + 4);
+        g.vx = dirX * launchSpeed;
+        g.vy = dirY * launchSpeed;
+        spawnParticles(cn.x, cn.y, '#ff8844', 25, 5);
+      }
+
+      state.shakeTimer = 8;
+      state.shakeIntensity = 4;
+
+      // Reset to idle
+      cn.mode = 'idle';
+      cn.lockedBall = null;
+      cn.lockedGhostIdx = -1;
+      cn.countdown = 0;
+      cn.launchGrace = 15;
+    }
+  } else if (cn.mode === 'idle') {
+    // Oscillate between minAngle (-45°) and maxAngle (135°)
+    cn.angle += cn.rotateSpeed * cn.dir;
+    if (cn.angle >= cn.maxAngle) {
+      cn.angle = cn.maxAngle;
+      cn.dir = -1;
+    } else if (cn.angle <= cn.minAngle) {
+      cn.angle = cn.minAngle;
+      cn.dir = 1;
+    }
+  }
+}
+
+function drawCannon() {
+  if (!state.cannon) return;
+  const cn = state.cannon;
+
+  const tipX = cn.x + Math.cos(cn.angle) * cn.barrelLength;
+  const tipY = cn.y + Math.sin(cn.angle) * cn.barrelLength;
+
+  const locked = cn.mode === 'locked';
+  const pulse = Math.sin(Date.now() * 0.008) * 0.5 + 0.5;
+
+  ctx.save();
+
+  // ── Barrel ──
+  const barrelThick = locked ? 12 + pulse * 3 : 10;
+
+  // Barrel glow
+  ctx.shadowColor = locked ? '#ff3322' : '#ff8844';
+  ctx.shadowBlur = locked ? 18 + pulse * 10 : 10;
+  ctx.strokeStyle = locked ? `rgba(255, 80, 50, ${0.7 + pulse * 0.3})` : 'rgba(255, 150, 80, 0.8)';
+  ctx.lineWidth = barrelThick;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cn.x, cn.y);
+  ctx.lineTo(tipX, tipY);
+  ctx.stroke();
+
+  // Barrel inner highlight
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = locked ? `rgba(255, 200, 150, ${0.4 + pulse * 0.3})` : 'rgba(255, 220, 180, 0.4)';
+  ctx.lineWidth = barrelThick * 0.4;
+  ctx.beginPath();
+  ctx.moveTo(cn.x, cn.y);
+  ctx.lineTo(tipX, tipY);
+  ctx.stroke();
+
+  // ── Locked ball at tip ──
+  if (locked) {
+    const lockedBall = cn.lockedBall === 'main' ? state.ball
+      : (cn.lockedGhostIdx >= 0 ? state.ghostBalls[cn.lockedGhostIdx] : null);
+    if (lockedBall) {
+      ctx.shadowColor = '#ff4422';
+      ctx.shadowBlur = 15 + pulse * 10;
+      const lockGrad = ctx.createRadialGradient(
+        lockedBall.x - 2, lockedBall.y - 2, 1,
+        lockedBall.x, lockedBall.y, lockedBall.r
+      );
+      lockGrad.addColorStop(0, `rgba(255, 200, 150, ${0.7 + pulse * 0.3})`);
+      lockGrad.addColorStop(0.6, `rgba(255, 100, 50, ${0.6 + pulse * 0.2})`);
+      lockGrad.addColorStop(1, '#cc2200');
+      ctx.fillStyle = lockGrad;
+      ctx.beginPath();
+      ctx.arc(lockedBall.x, lockedBall.y, lockedBall.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  // ── Countdown ring ──
+  if (locked && cn.countdown > 0) {
+    const ringX = cn.x;
+    const ringY = cn.y - cn.barrelLength - 20;
+    const ringR = 12;
+
+    ctx.strokeStyle = locked ? `rgba(255, 100, 50, ${0.4 + pulse * 0.4})` : 'rgba(255, 180, 100, 0.5)';
+    ctx.lineWidth = 2;
+    ctx.shadowColor = '#ff6644';
+    ctx.shadowBlur = 6 + pulse * 4;
+    ctx.beginPath();
+    ctx.arc(ringX, ringY, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Countdown number
+    const secs = Math.ceil(cn.countdown / 60);
+    if (secs >= 1 && secs <= 3) {
+      const textAlpha = 0.5 + pulse * 0.5;
+      ctx.fillStyle = `rgba(255, 255, 255, ${textAlpha})`;
+      ctx.font = 'bold 16px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = '#ff8844';
+      ctx.shadowBlur = 8;
+      ctx.fillText(secs.toString(), ringX, ringY);
+      ctx.shadowBlur = 0;
+    }
+  }
+
+  // ── Base ──
+  ctx.shadowColor = locked ? '#ff3322' : '#ff8844';
+  ctx.shadowBlur = locked ? 14 + pulse * 6 : 10;
+
+  const baseGrad = ctx.createRadialGradient(cn.x, cn.y, 0, cn.x, cn.y, cn.baseRadius);
+  if (locked) {
+    baseGrad.addColorStop(0, '#ff9966');
+    baseGrad.addColorStop(0.6, '#cc3322');
+    baseGrad.addColorStop(1, '#441100');
+  } else {
+    baseGrad.addColorStop(0, '#ffcc88');
+    baseGrad.addColorStop(0.6, '#cc6633');
+    baseGrad.addColorStop(1, '#331a00');
+  }
+  ctx.fillStyle = baseGrad;
+  ctx.beginPath();
+  ctx.arc(cn.x, cn.y, cn.baseRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Base border ring
+  ctx.strokeStyle = locked ? '#ff5544' : '#ffaa66';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // Center dot
+  ctx.fillStyle = locked ? `rgba(255, 180, 120, ${0.6 + pulse * 0.4})` : '#ffddbb';
+  ctx.beginPath();
+  ctx.arc(cn.x, cn.y, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
 // Helper: rounded rectangle path
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -2393,6 +2652,7 @@ function update() {
   updateFlippers();
   updateSliderBox();
   updateSlotMachine();
+  updateCannon();
   updateActiveEffects();
   updateBall();
   updateGhostBalls();
@@ -2435,6 +2695,7 @@ function draw() {
   drawGhostSwitches();
   drawFlippers();
   drawAnchor();
+  drawCannon();
   drawSliderBox();
   drawSlotMachine();
   drawBall();
