@@ -855,19 +855,23 @@ function resolveBallWalls(b) {
 function resolveBallBumpers(b, isGhost) {
   let hitBumper = null;
   state.bumpers.forEach(bumper => {
-    if (bumper.cooldown > 0) return;
     const hit = circleCircleHit({ x: b.x, y: b.y, r: b.r }, bumper);
     if (hit) {
-      bumper.cooldown = 8;
+      // Always bounce — cooldown only gates scoring/visuals, not physics
       const turboMult = hasEffect('TURBO_BOUNCE') ? 1.5 : 1;
       const bounceForce = (8 + Math.random() * 2) * turboMult;
       b.vx = -hit.nx * bounceForce;
       b.vy = -hit.ny * bounceForce;
       b.x -= hit.nx * (b.r + bumper.r - hit.dist + 2);
       b.y -= hit.ny * (b.r + bumper.r - hit.dist + 2);
-      bumper.flash = 10;
-      spawnParticles(bumper.x, bumper.y, bumper.glow, 6, 3);
-      hitBumper = bumper;
+
+      // Cooldown prevents re-scoring and excessive visual feedback
+      if (bumper.cooldown <= 0) {
+        bumper.cooldown = 8;
+        bumper.flash = 10;
+        spawnParticles(bumper.x, bumper.y, bumper.glow, 6, 3);
+        hitBumper = bumper;
+      }
     }
   });
   // Don't score when called from updateGhostBalls (they score via the
